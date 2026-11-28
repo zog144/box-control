@@ -488,6 +488,71 @@ class BoxControl:
         with self._mutation(build_entity='resource:'+resource_id):
             return BuildJobs(self).register(resource_id, **inputs)
 
+    def inspect_prejob_registration(self, resource_id, *, registration):
+        """Distinguish a retained registration from proven two-layer absence.
+
+        Does not enter the mutation/recovery session, replay register, fabricate
+        a released row, or clear an interrupted marker. The Project lock and
+        daemon's serialized absence RPC exclude supported concurrent registration.
+        """
+        from .build_jobs import BuildJobs
+        from .build_protocol import identity, canonical_registration
+        from .durability import _blocked_projects
+        from .errors import RecoveryRequired
+        resource_id = identity(resource_id)
+        intent = canonical_registration(registration)
+        entity = 'resource:' + resource_id
+        try:
+            self.project.require_state_allowed()
+            self.project._validate_controller_state()
+            with ProjectLock(self.project.lock_file,
+                             timeout_seconds=self.mutation_lock_timeout_seconds):
+                self.project.require_state_allowed()
+                self.project._validate_controller_state()
+                store = BuildJobs(self)
+                def entries(directory):
+                    try:
+                        return list(directory.iterdir())
+                    except FileNotFoundError:
+                        return []
+                def result(state):
+                    return {'resource_id': resource_id, 'state': state}
+                if any(p.name == resource_id + '.json'
+                       for p in entries(store.resources)):
+                    local = store.load(entity)
+                    store.require_inherited(local)
+                    if local.get('resource_id') != resource_id or local.get('intent') != intent:
+                        raise RecoveryRequired('retained registration identity or intent differs')
+                    return result('present')
+                # Absence cannot supersede an interrupted session, partial
+                # publication, or any unexplained job binding.
+                if self.project.path in _blocked_projects:
+                    raise RecoveryRequired('Project has unresolved mutation')
+                for p in entries(self.project.state_dir):
+                    if any(p.name == name or p.name.startswith(name + '.')
+                           for name in ('mutation-incomplete.json',
+                                        'session-recovery-pending.json',
+                                        'build-pruning.json')):
+                        raise RecoveryRequired('Project recovery evidence remains')
+                if any(p.name.startswith(resource_id + '.')
+                       for p in entries(store.resources)):
+                    raise RecoveryRequired('partial registration evidence remains')
+                for p in entries(store.directory):
+                    if p.name.endswith('.pending'):
+                        raise RecoveryRequired('partial job evidence remains')
+                    if not p.name.endswith('.json'):
+                        raise RecoveryRequired('unrecognized job evidence remains')
+                    job = store.load('job:' + p.stem)
+                    if job['request']['build_root_id'] == resource_id:
+                        raise RecoveryRequired('job evidence retains resource')
+                remote = store.call('registration_absence', resource_id=resource_id)
+                if remote != result('absent'):
+                    raise RecoveryRequired('privileged absence is not established')
+                return result('absent')
+        except (BoxControlError, OSError, ValueError, KeyError, TypeError) as exc:
+            raise RecoveryRequired(
+                f'pre-job registration unresolved for {resource_id}: {exc}') from exc
+
     def inspect_build_root(self, resource_id):
         """Read-only remote registration progress, even with a mutation marker."""
         from .build_jobs import BuildJobs
