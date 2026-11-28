@@ -151,13 +151,14 @@ class RootControlSystemdTransport:
 
         No identity selectors, uid/gid, User/Group, or caller-provided PID.
         Every request is sent by this process over AF_UNIX. Root-control must
-        validate the v2 wire contract and SO_PEERCRED, rejecting root peers.
+        validate the v2 wire contract and SO_PEERCRED (including exact 0:0).
         """
         from ..build_protocol import (
             INHERITED_EXECUTION_CONTRACT, canonical_registration,
             canonical_request, identity,
         )
         allowed = {
+            'registration_absence': {'resource_id'},
             'register': {'resource_id', 'prepared_root', 'source_directory',
                          'output_directory', 'input_manifest_id'},
             'prepare': {'job_id', 'request'},
@@ -176,6 +177,8 @@ class RootControlSystemdTransport:
             identity(kwargs['resource_id'])
             canonical_registration({k: v for k, v in kwargs.items()
                                     if k != 'resource_id'})
+        elif operation == 'registration_absence':
+            identity(kwargs['resource_id'])
         elif operation in {'prepare', 'start'}:
             identity(kwargs['job_id'])
             canonical_request(kwargs['request'])
