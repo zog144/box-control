@@ -71,11 +71,18 @@ class BoxControl:
         )
 
     @contextmanager
-    def _mutation(self, *, build_entity=None, launch_intent=None):
+    def _mutation(self, *, build_entity=None, launch_intent=None, release_resource=None):
         self.project.require_state_allowed()
         # Lock bootstrap may create state/, but the guard synchronizes its
         # ancestry before allowing any controller or external lifecycle work.
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            from .build_jobs import BuildJobs
+            store = BuildJobs(self)
+            if release_resource is not None and store.begin_release_recovery(release_resource):
+                yield
+                store.finish_release_recovery(release_resource)
+                return
+            store.guard_release_recovery(build_entity)
             if launch_intent is not None:
                 from .workspaces import Workspaces
                 application, request, workspace, parameters = launch_intent
@@ -582,7 +589,7 @@ class BoxControl:
 
     def release_build_root(self, resource_id):
         from .build_jobs import BuildJobs
-        with self._mutation(build_entity='resource:'+resource_id):
+        with self._mutation(build_entity='resource:'+resource_id, release_resource=resource_id):
             return BuildJobs(self).release_root(resource_id)
 
     def preflight_application_launch(self, application_name: str, *, workspace_id=None, parameters=None):

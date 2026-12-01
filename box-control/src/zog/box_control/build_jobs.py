@@ -7,7 +7,7 @@ import secrets
 import time
 
 from .boot import current_boot_id
-from .durability import replace_json, remove_file, _blocked_projects
+from .durability import replace_json, remove_file, synchronize_directory, _blocked_projects
 from .errors import RecoveryRequired, RuntimeOperationError, PersistenceError
 from .retention import Retention, TOKEN, WINDOW_SECONDS
 from .build_protocol import (canonical_registration, canonical_request, identity,
@@ -51,7 +51,96 @@ class BuildJobs:
     def point(self, entity, *, preparing=False):
         replace_json(self.marker, {'schema': 3, 'build_entity': entity, 'preparing': preparing})
 
+    RELEASE_RECOVERY = 'zog-build-release-recovery-v1'
+
+    def _release_marker(self, raw):
+        return {'schema': self.RELEASE_RECOVERY, 'build_entity': raw['entity'],
+                'intent_sha256': self._prune_digest(raw['intent'])}
+
+    def _read_marker(self):
+        try:
+            return json.loads(self.marker.read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            raise RecoveryRequired('unreadable build recovery marker') from exc
+
+    def guard_release_recovery(self, entity=None):
+        """Before ordinary recovery: never replay a retained registration."""
+        marker = self._read_marker()
+        if marker is None:
+            return
+        if marker.get('schema') == self.RELEASE_RECOVERY:
+            raise RecoveryRequired('explicit same-resource release recovery required')
+        if marker.get('schema') == 3:
+            target = marker.get('build_entity', '')
+            if target.startswith('resource:') and target != entity:
+                if self.path(target).exists():
+                    record = self.load(target)
+                    if record.get('state') == 'registering':
+                        raise RecoveryRequired('explicit registration disposition required')
+
+    def begin_release_recovery(self, resource_id):
+        """Transfer a retained pre-job marker atomically, without unlinking it.
+
+        Only the exact public release is admitted; no general recovery,
+        retention, or new work is performed while this interlock is held.
+        Caller holds the original ProjectLock.
+        """
+        entity = 'resource:' + identity(resource_id)
+        marker = self._read_marker()
+        if marker is None or marker.get('build_entity') != entity:
+            return False
+        old = marker == {'schema': 3, 'build_entity': entity, 'preparing': False}
+        recovery = marker.get('schema') == self.RELEASE_RECOVERY
+        if not old and not recovery:
+            return False
+        raw = self.load(entity)
+        self.require_inherited(raw)
+        if old and raw.get('state') != 'registering':
+            return False
+        if (raw.get('resource_id') != resource_id
+                or canonical_registration(raw['intent']) != raw['intent']
+                or raw.get('state') not in ('registering', 'releasing', 'released')):
+            raise RecoveryRequired('release recovery record differs')
+        self.project._validate_controller_state()
+        # Partial publication and other recovery evidence cannot be ignored.
+        for entry in self.project.state_dir.iterdir():
+            if (entry.name.startswith(self.marker.name + '.')
+                    or any(entry.name == name or entry.name.startswith(name + '.')
+                           for name in ('session-recovery-pending.json',
+                                        'build-pruning.json', 'retention-incomplete.json'))):
+                raise RecoveryRequired('other recovery evidence remains')
+        for directory in (self.resources, self.directory):
+            if directory.exists():
+                for entry in directory.iterdir():
+                    if entry.suffix != '.json':
+                        raise RecoveryRequired('partial build record publication remains')
+                    if directory == self.directory:
+                        job = self.load('job:' + entry.stem)
+                        if job['request']['build_root_id'] == resource_id:
+                            raise RecoveryRequired('pre-job release has associated job evidence')
+        selected = self._release_marker(raw)
+        if recovery and marker != selected:
+            raise RecoveryRequired('release recovery marker differs')
+        if old:
+            replace_json(self.marker, selected)
+        # A visible replacement may have failed its parent directory barrier.
+        synchronize_directory(self.marker.parent)
+        return True
+
+    def finish_release_recovery(self, resource_id):
+        raw = self.load('resource:' + identity(resource_id))
+        if raw.get('state') != 'released' or self._read_marker() != self._release_marker(raw):
+            raise RecoveryRequired('release recovery has not reached its terminal state')
+        # The row can be visible after an interrupted rename; re-establish its
+        # directory barrier before removing the only remaining admission fence.
+        synchronize_directory(self.resources)
+        remove_file(self.marker)
+        _blocked_projects.discard(self.project.path)
+
     def admission(self, entity=None):
+        self.guard_release_recovery(entity)
         if self.marker.exists():
             marker = json.loads(self.marker.read_text())
             if marker.get('schema') == 3:
@@ -285,7 +374,12 @@ class BuildJobs:
             job=self.load('job:'+path.stem)
             if job['request']['build_root_id']==resource_id and not job['resources_released']:
                 raise RuntimeOperationError('build resource still retained by a job')
-        self.point(raw['entity'])
+        marker = self._read_marker()
+        if marker is not None and marker.get('schema') == self.RELEASE_RECOVERY:
+            if marker != self._release_marker(raw):
+                raise RecoveryRequired('release recovery marker differs')
+        else:
+            self.point(raw['entity'])
         raw['state']='releasing'
         self.save(raw)
         self.call('release',build_root_id=resource_id)
