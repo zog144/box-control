@@ -143,11 +143,17 @@ class SharedJobs(BuildJobs):
                 self.save(raw)
             return getattr(self,operation)(job_id)
 
-    def refresh(self, job_id):
-        raw=self.load('job:'+job_id)
-        # Retain server's cgroup I/O evidence before inherited cleanup removes
-        # the unit. Observation wire is independently bound to this job.
-        return super().refresh(job_id)
-
-    def save(self, raw):
-        super().save(raw)
+    def retain_observation(self, raw, observed):
+        # Exact privileged per-job accounting must be saved before cleanup.
+        # No synthetic zero for a missing counter.
+        evidence=observed.get('cgroup_io')
+        if evidence is not None:
+            if (type(evidence) is not dict or evidence.get('job_id')!=raw['job_id']
+                    or evidence.get('boot_id')!=str(raw['boot_id']).replace('-','')
+                    or evidence.get('invocation_id')!=observed.get('invocation_id')
+                    or not isinstance(evidence.get('io_stat'),str)
+                    or len(evidence['io_stat'])>65536):
+                raise RecoveryRequired('foreign shared cgroup I/O evidence')
+            raw['cgroup_io']=evidence
+        if observed.get('cgroup_empty') is True and observed.get('active_state') in ('inactive','failed'):
+            self.save(raw)

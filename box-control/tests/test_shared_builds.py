@@ -20,6 +20,11 @@ class Server:
         self.results = {}
         self.lose = False
         self.uncertain = False
+        self.pending = False
+        self.job_calls = []
+        self.start_lost = False
+        self.live = False
+        self.jobs = {}
         self.foreign = False
         self.capabilities = CAPABILITIES
 
@@ -27,13 +32,15 @@ class Server:
         self.calls.append(operation)
         if operation == 'capabilities':
             return self.capabilities
+        if operation=='root_status':
+            return dict(root_id=kw['root_id'],state='released',binding=shared_builds.SharedBuilds(SimpleNamespace(project=Project(project_root),systemd_transport=self)).binding,pending=None,prefix=[],import_io=None,integrations=[],footprint_absent=True,jobs=[],cleanup_verified=True)
         request, key = kw['request'], kw['request_id']
         binding = shared_builds.SharedBuilds(SimpleNamespace(
             project=Project(project_root),systemd_transport=self)).binding
         answer = dict(request_id=key,root_id=request['root_id'],
                       state=TERMINAL[request['operation']],binding=binding)
         if operation == 'status':
-            return self.results.get(key,dict(answer,state='pending' if self.uncertain else 'absent'))
+            return self.results.get(key,dict(answer,state='unresolved' if self.uncertain else 'pending' if self.pending else 'absent'))
         if self.foreign:
             return dict(answer,root_id='f'*32)
         self.results[key] = answer
@@ -41,6 +48,31 @@ class Server:
             self.lose = False
             raise OSError('lost reply')
         return answer
+
+    def shared_build_call(self,operation,*,project_root,root_id,workspace_id,workspace_request,job_id,request_id,**kw):
+        self.job_calls.append((operation,job_id))
+        assert workspace_id==workspace_request[:32]
+        if operation=='prepare':
+            self.jobs[job_id]=kw['request']
+            return dict(unit_name='unit-'+job_id,slice_name='slice-'+job_id,resolved_executable='/bin/cc')
+        if operation=='start':
+            if self.start_lost:
+                raise OSError('lost start response')
+            return {}
+        if operation=='observe':
+            if self.start_lost:
+                return dict(exists=False)
+            return dict(exists=True,transient=True,invocation_id='a'*32,
+                active_state='active' if self.live else 'inactive',cgroup_empty=not self.live,
+                ExecMainCode=1,ExecMainStatus=0,ExecMainExitTimestampMonotonic=1,
+                result='success',cgroup_io=dict(job_id=job_id,boot_id='b'*32,
+                    invocation_id='a'*32,io_stat='8:0 rbytes=12 wbytes=34'))
+        if operation=='cleanup':
+            return True
+        if operation=='cancel':
+            self.live=False
+            return None
+        raise AssertionError(operation)
 
 
 @pytest.fixture
@@ -51,7 +83,7 @@ def fixture(tmp_path, monkeypatch):
     project = Project(tmp_path/'project')
     project.path.mkdir()
     server = Server()
-    control = BoxControl(project,systemd_transport=server,mutation_lock_timeout_seconds=0)
+    control = BoxControl(project,systemd_transport=server,mutation_lock_timeout_seconds=0,boot_id_provider=lambda:'b'*32)
     pipeline, attempt = '1'*32, 'image-'+'2'*32
     root = digest(dict(pipeline=pipeline,attempt=attempt,contract=CONTRACT))[:32]
     state = project.state_dir/'image-build'
@@ -200,3 +232,103 @@ def test_transport_separate_wire_contract(fixture,monkeypatch):
         transport.shared_compilation('call',project_root=f.project.path,
             request=f.opened,request_id=digest(f.opened),uid=0)
     assert len(captured)==1
+
+def command(f,workspace):
+    key=digest(workspace)
+    return dict(build_root_id=f.root,source_workspace_id=key[:32]+'-source',
+        output_workspace_id=key[:32]+'-output',command=['cc','--version'],environment={'PATH':'/bin'},
+        working_directory='/image-build/source',startup_timeout_seconds=5,execution_timeout_seconds=10,
+        termination_grace_seconds=3,resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':100000000},
+        read_only_root=True,network_access=False)
+
+
+def submit(f,workspace):
+    key=digest(workspace)
+    token=f.control.issue_shared_build_request_id(root_id=f.root,workspace_request=key)
+    return f.control.submit_shared_build_job(request_id=token,root_id=f.root,
+        workspace_request=key,**command(f,workspace))
+
+
+def test_shared_job_completion_and_release_fence(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);workspace=f.workspace();f.call(workspace)
+    row=submit(f,workspace)
+    assert row['outcome']=='success' and row['process_cleanup_complete']
+    assert row['cgroup_io']['io_stat']=='8:0 rbytes=12 wbytes=34'
+    release=dict(operation='workspace-release',root_id=f.root,package='libpng',workspace_request=digest(workspace))
+    with pytest.raises(RecoveryRequired,match='still retained'):
+        f.call(release)
+    f.control.release_shared_build_job(row['job_id'])
+    f.call(release)
+    assert [op for op,_ in f.server.job_calls]==['prepare','start','observe','cleanup']
+    assert not (f.project.state_dir/'build-resource').exists()
+    assert not (f.project.state_dir/'build-job').exists()
+
+
+def test_uncertain_start_never_replayed_and_unknown_refused(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);workspace=f.workspace();f.call(workspace)
+    key=digest(workspace);token=f.control.issue_shared_build_request_id(root_id=f.root,workspace_request=key)
+    f.server.start_lost=True
+    from zog.box_control.build_jobs import BuildJobs
+    with pytest.raises(RecoveryRequired):
+        f.control.submit_shared_build_job(request_id=token,root_id=f.root,workspace_request=key,**command(f,workspace))
+    job=BuildJobs.job_id(token)
+    assert f.control.inspect_shared_build_job(job)['state']=='starting'
+    observed=f.control.refresh_shared_build_job(job)
+    assert observed['outcome']=='unknown' and not observed['process_cleanup_complete']
+    assert [op for op,_ in f.server.job_calls].count('start')==1
+    with pytest.raises(RecoveryRequired,match='unfinished'):
+        submit(f,workspace)
+    with pytest.raises(RuntimeOperationError):
+        f.control.release_shared_build_job(job)
+
+
+def test_cancel_shared_running_job(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);workspace=f.workspace();f.call(workspace)
+    f.server.live=True
+    row=submit(f,workspace)
+    assert row['state']=='running'
+    cancelled=f.control.cancel_shared_build_job(row['job_id'])
+    assert cancelled['outcome']=='cancelled' and cancelled['process_cleanup_complete']
+    f.control.release_shared_build_job(row['job_id'])
+    assert [op for op,_ in f.server.job_calls].count('start')==1
+
+
+def test_inventory_reference_preserves_logical_identity(fixture,monkeypatch):
+    f=fixture
+    transport=RootControlSystemdTransport()
+    calls=[]
+    monkeypatch.setattr(transport,'_request',lambda op,**kw:calls.append((op,kw)))
+    rows=[dict(path='usr/share/'+str(i)+'-'+'x'*120,kind='file',mode=420) for i in range(10000)]
+    req=dict(operation='integrate',root_id=f.root,package='libpng',index=0,prefix=[],
+        output=f.workspace()['output'],result_identity='6'*64,output_inventory=rows,
+        replacement={},workspace_release='7'*64)
+    key=digest(req)
+    transport.shared_compilation('call',project_root=f.project.path,request=req,request_id=key)
+    wire=calls[0][1]
+    assert wire['request_id']==key
+    assert 'output_inventory' not in wire['request']
+    ref=wire['request']['inventory_ref']
+    assert ref['rows_sha256']==digest(rows) and ref['rows_count']==len(rows)
+    from zog.box_control.shared_protocol import wire_size
+    wire_size(dict(operation=calls[0][0],**wire))
+    reconstructed={k:v for k,v in wire['request'].items() if k!='inventory_ref'}
+    reconstructed['output_inventory']=rows
+    assert digest(reconstructed)==key
+
+
+def test_lifecycle_pending_exact_retry_not_start(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.server.foreign=True
+    with pytest.raises(RuntimeOperationError):
+        f.call(f.opened)
+    f.server.foreign=False
+    f.server.pending=True
+    f.call(f.opened)
+    assert f.server.calls.count('call')==2 and not f.server.job_calls

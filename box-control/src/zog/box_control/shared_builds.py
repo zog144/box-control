@@ -193,6 +193,7 @@ class SharedBuilds:
                 observed = receipt(self._remote('status', request=request, request_id=request_id),
                                    request, request_id, self.binding, status=True)
                 if observed['state'] == TERMINAL[request['operation']]:
+                    self._verify_terminal(request)
                     previous['receipt'] = observed
                     replace_json(path, previous)
                     return observed
@@ -212,9 +213,16 @@ class SharedBuilds:
                 replace_json(path, previous)
             result = receipt(self._remote('call', request=request, request_id=request_id),
                              request, request_id, self.binding)
+            self._verify_terminal(request)
             previous['receipt'] = result
             replace_json(path, previous)
             return result
+
+    def _verify_terminal(self, request):
+        if request['operation']=='release':
+            result=self.root_status(request['root_id'])
+            if not cleanup_proven(result):
+                raise RecoveryRequired('privileged root release cleanup unproven')
 
     def status(self, raw, request_id):
         request = self._request(raw, request_id, 'status')

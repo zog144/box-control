@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'box-control/src/zog/box_control/shared_*.py'
+      - 'box-control/tests/test_shared_storage_pair.py'
       - 'box-control/tests/test_shared_builds.py'
       - '.github/workflows/shared-compilation.yml'
 permissions:
