@@ -13,7 +13,7 @@ from .root_protocol import MAX_MESSAGE
 
 CONTRACT = 'zog-shared-compilation-v1'
 CAPABILITIES = {'contract': CONTRACT, 'features': [
-    'lifecycle', 'finite-jobs', 'authoritative-status']}
+    'lifecycle', 'finite-jobs', 'authoritative-status', 'inventory-reference-v1', 'root-cleanup-proof-v1']}
 TERMINAL = {'open':'ready', 'workspace-open':'ready',
             'workspace-release':'released', 'integrate':'integrated',
             'release':'released'}
@@ -120,7 +120,7 @@ def canonical_request(project_root, raw, request_id):
     state = project / 'state/image-build'
     if op == 'open':
         need(raw['contract'] == CONTRACT and hex_id(raw['pipeline_id'], 32)
-             and name(raw['attempt_id']) and hex_id(raw['compiler_generation'])
+             and type(raw['attempt_id']) is str and re.fullmatch('image-[0-9a-f]{32}', raw['attempt_id']) is not None and hex_id(raw['compiler_generation'])
              and hex_id(raw['compiler_manifest_identity']), 'invalid shared compiler binding')
         need(raw['root_id'] == digest(dict(pipeline=raw['pipeline_id'],
              attempt=raw['attempt_id'],contract=CONTRACT))[:32], 'shared root identity differs')
@@ -173,3 +173,69 @@ def receipt(value, request, request_id, binding, *, status=False):
          and type(value['binding'].get('uid')) is int and type(value['binding'].get('gid')) is int,
          'foreign or incomplete shared receipt')
     return value
+
+# Bounded logical request; never enlarge the existing frame.
+MAX_INVENTORY_BYTES = 64 * 1024 * 1024
+
+def wire_request(project_root, request, request_id, operation):
+    """Compact large integrate requests by reference to exact package result.json.
+
+    The daemon must reconstruct the full canonical request from the independently
+    confined package result record and verify request_id before any mutation.
+    No arbitrary reference path or truncated inventory is accepted.
+    """
+    envelope = dict(operation='shared_compilation_'+operation,
+                    project_root=str(project_root),shared_contract=CONTRACT,
+                    request=request,request_id=request_id)
+    size = len(json.dumps(envelope,separators=(',', ':'),allow_nan=False).encode())
+    if size <= MAX_MESSAGE:
+        return request
+    need(request['operation']=='integrate', 'shared request exceeds bounded RPC framing')
+    rows = request['output_inventory']
+    raw = json.dumps(rows,sort_keys=True,separators=(',', ':'),allow_nan=False).encode()
+    need(len(raw)<=MAX_INVENTORY_BYTES,'shared inventory exceeds bounded result representation')
+    compact = {k:v for k,v in request.items() if k!='output_inventory'}
+    compact['inventory_ref'] = dict(kind='package-result-v1',rows_sha256=hashlib.sha256(raw).hexdigest(),
+                                    rows_count=len(rows),rows_bytes=len(raw))
+    wire_size(dict(envelope,request=compact))
+    return compact
+
+def job_binding(root_id, workspace_request):
+    need(hex_id(root_id,32) and hex_id(workspace_request), 'invalid shared job binding')
+    return dict(root_id=root_id,workspace_id=workspace_request[:32],workspace_request=workspace_request)
+
+def canonical_job(request, binding):
+    from .build_protocol import canonical_request as ordinary
+    need(type(request) is dict and request.get('build_root_id')==binding['root_id']
+         and request.get('source_workspace_id')==binding['workspace_id']+'-source'
+         and request.get('output_workspace_id')==binding['workspace_id']+'-output'
+         and 'device_profile' not in request, 'foreign shared job workspace or device profile')
+    # Reuse ordinary command validation, substituting only the identity used by
+    # the isolated validator. Return the original shared binding unchanged.
+    ws = binding['workspace_id']
+    ordinary(dict(request,build_root_id=ws))
+    return json.loads(json.dumps(request,allow_nan=False))
+
+def root_status(value, root_id, binding):
+    """Require independent privileged cleanup proof, not storage-only absence."""
+    need(type(value) is dict and set(value)=={
+        'root_id','state','binding','pending','prefix','import_io','integrations',
+        'footprint_absent','jobs','cleanup_verified'}
+        and value['root_id']==root_id and value['binding']==binding
+        and value['state'] in ('absent','opening','ready','releasing','released','unresolved')
+        and type(value['footprint_absent']) is bool and type(value['cleanup_verified']) is bool
+        and type(value['jobs']) is list and type(value['integrations']) is list,
+        'invalid authoritative shared root status')
+    prefix(value['prefix'])
+    need(value['pending'] is None or hex_id(value['pending']), 'invalid pending shared operation')
+    if value['import_io'] is not None:
+        io=value['import_io']
+        need(type(io) is dict and type(io.get('completed_full_imports')) is int
+             and io['completed_full_imports']==1, 'invalid shared import accounting')
+    return value
+
+def cleanup_proven(value):
+    return (value['state'] in ('released','absent') and value['pending'] is None
+            and value['footprint_absent'] is True and value['cleanup_verified'] is True
+            and all(type(job) is dict and job.get('process_cleanup_complete') is True
+                    and job.get('resources_released') is True for job in value['jobs']))

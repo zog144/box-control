@@ -496,6 +496,42 @@ class BoxControl:
         from .shared_builds import SharedBuilds
         return SharedBuilds(self).status(request, request_id)
 
+    def shared_root_status(self, root_id):
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).root_status(root_id)
+
+    def shared_reclamation_status(self, root_id):
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).reclamation_status(root_id)
+
+    def issue_shared_build_request_id(self, *, root_id, workspace_request):
+        from .shared_jobs import SharedJobs
+        jobs=SharedJobs(self)
+        with jobs.session(root_id,workspace_request):
+            return jobs.issue()
+
+    def submit_shared_build_job(self, *, request_id, root_id, workspace_request, **request):
+        from .shared_jobs import SharedJobs
+        jobs=SharedJobs(self)
+        with jobs.session(root_id,workspace_request):
+            return jobs.submit_shared(request_id,request,root_id,workspace_request)
+
+    def inspect_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).load('job:'+job_id)
+
+    def refresh_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).operate('refresh',job_id)
+
+    def cancel_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).operate('cancel',job_id)
+
+    def release_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).operate('release_job',job_id)
+
     def issue_build_request_id(self):
         from .build_jobs import BuildJobs
         self.project.require_state_allowed()

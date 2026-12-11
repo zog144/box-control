@@ -10,7 +10,7 @@ from .durability import replace_json, synchronize_directory, _blocked_projects
 from .errors import RecoveryRequired, RuntimeOperationError
 from .locking import ProjectLock
 from .shared_protocol import (CAPABILITIES, CONTRACT, TERMINAL, canonical_request,
-                              digest, inventory, receipt, wire_size)
+                              digest, inventory, receipt, wire_request, root_status, cleanup_proven)
 
 # Explicit source gate, not a caller flag or a transport fallback.
 CLIENT_COMPLETE = False
@@ -165,9 +165,7 @@ class SharedBuilds:
 
     def _request(self, raw, request_id, operation):
         request = canonical_request(self.project.path, raw, request_id)
-        wire_size(dict(operation='shared_compilation_'+operation,
-                       project_root=str(self.project.path),shared_contract=CONTRACT,
-                       request=request,request_id=request_id))
+        wire_request(self.project.path, request, request_id, operation)
         return request
 
     def call(self, raw, request_id):
@@ -190,15 +188,15 @@ class SharedBuilds:
                 synchronize_directory(self.directory)
                 if previous['receipt'] is not None:
                     return previous['receipt']
-                # No blind resend. Only serialized authoritative absence of
-                # this exact operation permits a same-ID call.
+                # Serialized status pending is the server's exact lifecycle
+                # roll-forward permission. Never applies to finite job starts.
                 observed = receipt(self._remote('status', request=request, request_id=request_id),
                                    request, request_id, self.binding, status=True)
                 if observed['state'] == TERMINAL[request['operation']]:
                     previous['receipt'] = observed
                     replace_json(path, previous)
                     return observed
-                if observed['state'] != 'absent':
+                if observed['state'] not in ('absent','pending'):
                     raise RecoveryRequired('shared operation still unresolved')
             else:
                 for other in groups.values():
@@ -206,6 +204,9 @@ class SharedBuilds:
                                                or other[-1]['receipt'] is None):
                         raise RecoveryRequired('another shared root owns Project admission')
                 self._admit(rows, request)
+                if request['operation'] in ('workspace-release','integrate','release'):
+                    from .shared_jobs import SharedJobs
+                    SharedJobs(self.control).require_quiet(request['root_id'], success=request['operation']=='integrate')
                 previous = dict(schema=CONTRACT, request_id=request_id, request=request,
                                 sequence=len(rows),binding=self.binding,receipt=None)
                 replace_json(path, previous)
@@ -234,4 +235,25 @@ class SharedBuilds:
                          request, request_id, self.binding, status=True)
         if previous['receipt'] is not None and result != previous['receipt']:
             raise RecoveryRequired('privileged status differs from terminal receipt')
+        return result
+
+    def root_status(self, root_id):
+        from .shared_protocol import hex_id
+        if not hex_id(root_id,32):
+            raise RuntimeOperationError('invalid shared root identity')
+        self.project.require_state_allowed()
+        self.project._validate_controller_state()
+        self._capabilities()
+        return root_status(self._remote('root_status',root_id=root_id),root_id,self.binding)
+
+    def reclamation_status(self, root_id):
+        """Evidence only; no local record removal or privileged forget."""
+        from .shared_jobs import SharedJobs
+        result=self.root_status(root_id)
+        rows=self._groups(self._records()).get(root_id,[])
+        if rows and (rows[-1]['request']['operation']!='release' or rows[-1]['receipt'] is None):
+            raise RecoveryRequired('local shared root release remains unresolved')
+        SharedJobs(self.control).require_quiet(root_id)
+        if not cleanup_proven(result):
+            raise RecoveryRequired('protected shared cleanup remains unresolved')
         return result
