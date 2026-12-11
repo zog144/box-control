@@ -47,6 +47,6 @@ jobs:
           python -m pytest -q -ra box-control/tests/test_shared_builds.py box-control/tests/test_selected_project_state.py
       - name: Actual protected store and Unix socket, simulated finite-job mechanism
         env:
-          PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
         run: |
           sudo --preserve-env=PYTHONPATH "$(which python)" -B -m pytest -q -ra box-control/tests/test_shared_storage_pair.py
