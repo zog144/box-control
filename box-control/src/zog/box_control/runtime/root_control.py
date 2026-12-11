@@ -142,6 +142,25 @@ class RootControlSystemdTransport:
         with self.operation_budget(10):
             return self._request('workspace_' + operation, project_root=str(project_root), **arguments)
 
+    def shared_compilation(self, operation, *, project_root, **arguments):
+        """Separate provisional wire envelope, never an inherited-v2 build RPC."""
+        from ..shared_protocol import CONTRACT, canonical_request, wire_size
+        if operation == 'capabilities':
+            if arguments:
+                raise RuntimeOperationError('unexpected capability fields')
+        elif operation in ('call', 'status'):
+            if set(arguments) != {'request', 'request_id'}:
+                raise RuntimeOperationError('unexpected shared operation fields')
+            canonical_request(project_root, arguments['request'], arguments['request_id'])
+        else:
+            raise RuntimeOperationError('unknown shared operation')
+        payload = dict(project_root=str(project_root), shared_contract=CONTRACT, **arguments)
+        wire_size(dict(operation='shared_compilation_' + operation, **payload))
+        if operation in ('status', 'capabilities'):
+            with self.operation_budget(10):
+                return self._request('shared_compilation_' + operation, **payload)
+        return self._request('shared_compilation_' + operation, **payload)
+
     def build_registration_status(self, *, project_root, resource_id):
         with self.operation_budget(10):
             return self._request('build_registration_status', project_root=str(project_root), resource_id=resource_id)

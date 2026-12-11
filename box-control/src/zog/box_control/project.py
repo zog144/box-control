@@ -121,7 +121,7 @@ class Project:
         stores = (
             self.application_request_dir, self.application_request_result_dir,
             *(self.state_dir / name for name in (
-                "build-job", "build-resource", "operation", "application-storage",
+                "build-job", "build-resource", "build-shared", "operation", "application-storage",
                 "workspace", "session-recovery")),
         )
         # Check state itself before any child lstat/iteration.

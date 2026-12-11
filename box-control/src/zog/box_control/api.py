@@ -76,6 +76,8 @@ class BoxControl:
         # Lock bootstrap may create state/, but the guard synchronizes its
         # ancestry before allowing any controller or external lifecycle work.
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            from .shared_builds import SharedBuilds
+            SharedBuilds(self).guard_ordinary_admission()
             if launch_intent is not None:
                 from .workspaces import Workspaces
                 application, request, workspace, parameters = launch_intent
@@ -476,6 +478,16 @@ class BoxControl:
 
     def application_request_result(self, request_id: str):
         return self._request_store().result(request_id)
+
+    def shared_call(self, request, request_id):
+        """Reserved shared lifecycle facade; refuses until the job port is reviewed."""
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).call(request, request_id)
+
+    def shared_status(self, request, request_id):
+        """Read-only shared-operation inspection; never resumes execution."""
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).status(request, request_id)
 
     def issue_build_request_id(self):
         from .build_jobs import BuildJobs
