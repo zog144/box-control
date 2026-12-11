@@ -92,8 +92,19 @@ def test_lost_reply_and_fresh_controller_reconcile_exact_receipt(fixture,monkeyp
     original=json.loads(next(ledger.iterdir()).read_text())
     assert original['receipt'] is None
     fresh=BoxControl(f.project,systemd_transport=f.server)
-    with pytest.raises(RecoveryRequired,match='owns Project'):
-        fresh.issue_build_request_id()
+    for operation in (
+        fresh.issue_build_request_id,
+        fresh.issue_application_request_id,
+        lambda: fresh.register_build_root(resource_id='f'*32,prepared_root='/tmp/root',
+            source_directory='/tmp/source',output_directory='/tmp/output',input_manifest_id='manifest'),
+        lambda: fresh.register_workspace('fixture',1),
+        lambda: fresh.cancel_application_launch('fixture',request_id='abc'),
+        lambda: fresh.refresh_application_preparation('fixture'),
+        lambda: fresh.abandon_application_operation('abc'),
+        fresh.recover_interrupted_session,
+    ):
+        with pytest.raises(RecoveryRequired,match='owns Project'):
+            operation()
     result=fresh.shared_call(f.opened,digest(f.opened))
     assert result==f.server.results[digest(f.opened)]
     assert f.server.calls.count('call')==1
