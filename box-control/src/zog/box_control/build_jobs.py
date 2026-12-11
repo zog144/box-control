@@ -179,6 +179,9 @@ class BuildJobs:
             raise
         return self.refresh(job_id)
 
+    def retain_observation(self, raw, observed):
+        """Optional contract-specific durable evidence before terminal cleanup."""
+
     def refresh(self, job_id):
         raw = self.load('job:'+identity(job_id))
         self.require_inherited(raw)
@@ -193,6 +196,7 @@ class BuildJobs:
         if raw['cancel_requested']:
             self.call('cancel',job_id=job_id,build_root_id=raw['request']['build_root_id'],expected_invocation_id=raw['invocation_id'])
         observed = self.call('observe', job_id=job_id,build_root_id=raw['request']['build_root_id'])
+        self.retain_observation(raw, observed)
         if 'journal_barrier' in observed:
             raw['journal_barrier'] = observed['journal_barrier']
         evidence = observed.get('terminal_evidence')

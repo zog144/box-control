@@ -121,7 +121,7 @@ class Project:
         stores = (
             self.application_request_dir, self.application_request_result_dir,
             *(self.state_dir / name for name in (
-                "build-job", "build-resource", "operation", "application-storage",
+                "build-job", "build-resource", "build-shared", "build-shared-job", "operation", "application-storage",
                 "workspace", "session-recovery")),
         )
         # Check state itself before any child lstat/iteration.
@@ -131,7 +131,7 @@ class Project:
             self.lock_file, self.state_file, self.runtime_reference_file,
             *(self.state_dir / name for name in (
                 "mutation-incomplete.json", "session-recovery-pending.json",
-                "request-identity.json", "build-request-identity.json",
+                "request-identity.json", "build-request-identity.json", "shared-build-request-identity.json",
                 "retention-incomplete.json", "build-pruning.json")),
         ):
             check(file, directory=False)

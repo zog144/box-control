@@ -70,12 +70,17 @@ class BoxControl:
             boot_id_provider=self.boot_id_provider,
         )
 
+    def _guard_shared_admission(self):
+        from .shared_builds import SharedBuilds
+        SharedBuilds(self).guard_ordinary_admission()
+
     @contextmanager
     def _mutation(self, *, build_entity=None, launch_intent=None):
         self.project.require_state_allowed()
         # Lock bootstrap may create state/, but the guard synchronizes its
         # ancestry before allowing any controller or external lifecycle work.
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             if launch_intent is not None:
                 from .workspaces import Workspaces
                 application, request, workspace, parameters = launch_intent
@@ -200,18 +205,21 @@ class BoxControl:
     def register_workspace(self, workspace_id, number, *, network='host-shared'):
         from .workspaces import Workspaces
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             with mutation_guard(self.project):
                 return Workspaces(self.project).register(workspace_id, number, network=network)
 
     def change_workspace_network(self, workspace_id, network):
         from .workspaces import Workspaces
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             with mutation_guard(self.project):
                 return Workspaces(self.project).change(workspace_id, network=network)
 
     def delete_workspace(self, workspace_id):
         from .workspaces import Workspaces
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             with mutation_guard(self.project):
                 return Workspaces(self.project).change(workspace_id, delete=True)
 
@@ -398,6 +406,7 @@ class BoxControl:
         """Issue an identity valid for first submission for 48 hours; accepts no work."""
         self.project.require_state_allowed()
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             return Retention(self.project).issue()
 
     def _submit_request(self, operation, *, application=None, runtime_id=None,
@@ -477,10 +486,57 @@ class BoxControl:
     def application_request_result(self, request_id: str):
         return self._request_store().result(request_id)
 
+    def shared_call(self, request, request_id):
+        """Reserved shared lifecycle facade; refuses until the job port is reviewed."""
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).call(request, request_id)
+
+    def shared_status(self, request, request_id):
+        """Read-only shared-operation inspection; never resumes execution."""
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).status(request, request_id)
+
+    def shared_root_status(self, root_id):
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).root_status(root_id)
+
+    def shared_reclamation_status(self, root_id):
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).reclamation_status(root_id)
+
+    def issue_shared_build_request_id(self, *, root_id, workspace_request):
+        from .shared_jobs import SharedJobs
+        jobs=SharedJobs(self)
+        with jobs.session(root_id,workspace_request):
+            return jobs.issue()
+
+    def submit_shared_build_job(self, *, request_id, root_id, workspace_request, **request):
+        from .shared_jobs import SharedJobs
+        jobs=SharedJobs(self)
+        with jobs.session(root_id,workspace_request):
+            return jobs.submit_shared(request_id,request,root_id,workspace_request)
+
+    def inspect_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).load('job:'+job_id)
+
+    def refresh_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).operate('refresh',job_id)
+
+    def cancel_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).operate('cancel',job_id)
+
+    def release_shared_build_job(self, job_id):
+        from .shared_jobs import SharedJobs
+        return SharedJobs(self).operate('release_job',job_id)
+
     def issue_build_request_id(self):
         from .build_jobs import BuildJobs
         self.project.require_state_allowed()
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             return BuildJobs(self).issue()
 
     def register_build_root(self, *, resource_id, **inputs):
@@ -641,6 +697,7 @@ class BoxControl:
         self.project.require_state_allowed()
         with ProjectLock(self.project.lock_file,
                          timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             return self._reconciler().operations.recover_interrupted_session()
 
     def recovery_status(self):
@@ -658,6 +715,7 @@ class BoxControl:
         """Explicitly abandon an uncertain operation, retaining cleanup protection."""
         self.project.require_state_allowed()
         with ProjectLock(self.project.lock_file, timeout_seconds=self.mutation_lock_timeout_seconds):
+            self._guard_shared_admission()
             return self._reconciler().operations.abandon(operation_id)
 
     def application_logs(self, runtime_id, program, *, cursor=None, limit=50):

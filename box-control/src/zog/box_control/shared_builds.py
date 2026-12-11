@@ -1,0 +1,267 @@
+"""Shared compilation controller lifecycle, separate from inherited-v2.
+
+Provisional source slice. Do not enable the public mutator until the
+privileged counterpart and shared finite-job routing are jointly reviewed.
+"""
+import json
+import os
+
+from .durability import replace_json, synchronize_directory, _blocked_projects
+from .errors import RecoveryRequired, RuntimeOperationError
+from .locking import ProjectLock
+from .shared_protocol import (CAPABILITIES, CONTRACT, TERMINAL, canonical_request,
+                              digest, inventory, receipt, wire_request, root_status, cleanup_proven)
+
+# Explicit source gate, not a caller flag or a transport fallback.
+CLIENT_COMPLETE = False
+
+
+class SharedBuilds:
+    def __init__(self, control):
+        self.control = control
+        self.project = control.project
+        self.directory = self.project.state_dir / 'build-shared'
+        self.transport = control.systemd_transport
+        self.binding = dict(project_root=str(self.project.path), uid=os.geteuid(), gid=os.getegid())
+
+    def _records(self):
+        self.project._validate_controller_state()
+        if not self.directory.exists():
+            return []
+        result = []
+        try:
+            for path in sorted(self.directory.iterdir()):
+                if path.suffix != '.json':
+                    raise RecoveryRequired('partial shared record publication remains')
+                raw = json.loads(path.read_text())
+                if (type(raw) is not dict or set(raw) != {
+                    'schema','request_id','request','sequence','binding','receipt'}
+                    or raw['schema'] != CONTRACT or raw['request_id'] != path.stem
+                    or raw['binding'] != self.binding
+                    or type(raw['sequence']) is not int or raw['sequence'] < 0):
+                    raise RecoveryRequired('invalid or foreign shared record')
+                request = canonical_request(self.project.path, raw['request'], path.stem)
+                if raw['receipt'] is not None:
+                    receipt(raw['receipt'], request, path.stem, self.binding)
+                result.append(raw)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeOperationError) as exc:
+            raise RecoveryRequired('cannot establish shared ledger custody') from exc
+        return result
+
+    def _groups(self, records):
+        groups = {}
+        for raw in records:
+            groups.setdefault(raw['request']['root_id'], []).append(raw)
+        for rows in groups.values():
+            rows.sort(key=lambda row: row['sequence'])
+            if [row['sequence'] for row in rows] != list(range(len(rows))):
+                raise RecoveryRequired('shared operation sequence differs')
+            for index, row in enumerate(rows):
+                self._admit(rows[:index], row['request'])
+        return groups
+
+    def guard_ordinary_admission(self):
+        # No metadata or syscall is added to ordinary build transport.
+        # Only a shared ledger under this Project introduces a fence.
+        if not self.directory.exists() and not self.directory.is_symlink():
+            return
+        for rows in self._groups(self._records()).values():
+            last = rows[-1]
+            if last['request']['operation'] != 'release' or last['receipt'] is None:
+                raise RecoveryRequired('shared compilation owns Project admission')
+
+    def _admit(self, rows, request):
+        op = request['operation']
+        if not rows:
+            if op != 'open':
+                raise RecoveryRequired('no locally bound shared root')
+            return
+        if any(row['receipt'] is None for row in rows):
+            raise RecoveryRequired('earlier shared operation remains unresolved')
+        opened = rows[0]['request']
+        if opened['operation'] != 'open' or op == 'open':
+            raise RecoveryRequired('shared root open identity differs')
+        if rows[-1]['request']['operation'] == 'release':
+            raise RecoveryRequired('shared root already released')
+        prefix = []
+        work = None
+        released = None
+        for row in rows[1:]:
+            prior = row['request']
+            action = prior['operation']
+            if action == 'workspace-open':
+                work, released = row, None
+            elif action == 'workspace-release':
+                released = row
+            elif action == 'integrate':
+                prefix.append(dict(package=prior['package'], result=prior['result_identity'],
+                                   integration=digest(row['receipt'])))
+                work, released = None, None
+        if op == 'release':
+            if work is not None and released is None:
+                raise RecoveryRequired('shared workspace still retained')
+            if request['reason'] == 'complete' and (
+                    request['prefix'] != prefix or [x['package'] for x in prefix] != opened['package_order']):
+                raise RecoveryRequired('shared integration incomplete')
+            return
+        order = opened['package_order']
+        if len(prefix) >= len(order) or request['package'] != order[len(prefix)]:
+            raise RecoveryRequired('shared package order differs')
+        if 'prefix' in request and request['prefix'] != prefix:
+            raise RecoveryRequired('shared integration prefix differs')
+        if op == 'workspace-open':
+            if work is not None:
+                raise RecoveryRequired('shared workspace already retained')
+            package = (self.project.state_dir/'image-build/attempts'/opened['attempt_id']
+                       /'packages'/request['package'])
+            if request['source'] != str(package/'source') or request['output'] != str(package/'output'):
+                raise RecoveryRequired('shared workspace belongs to another attempt')
+        elif op == 'workspace-release':
+            if work is None or released is not None or request['workspace_request'] != work['request_id']:
+                raise RecoveryRequired('shared workspace release identity differs')
+        elif op == 'integrate':
+            if (work is None or released is None or request['output'] != work['request']['output']
+                    or request['workspace_release'] != digest(released['receipt'])):
+                raise RecoveryRequired('shared integration lacks matching released workspace')
+            inventory(request['output_inventory'], hashes=opened['integrity_policy'] == 'full')
+
+    def _remote(self, operation, **kwargs):
+        try:
+            return self.transport.shared_compilation(operation, project_root=self.project.path, **kwargs)
+        except Exception as exc:
+            raise RecoveryRequired('shared controller operation unresolved') from exc
+
+    def _capabilities(self):
+        if not CLIENT_COMPLETE:
+            raise RecoveryRequired('shared finite-job port not yet reviewed; no isolated fallback')
+        if self._remote('capabilities') != CAPABILITIES:
+            raise RecoveryRequired('exact shared privileged contract unavailable')
+
+    def _check_fences(self):
+        self.project.require_state_allowed()
+        self.project._validate_controller_state()
+        if self.project.path in _blocked_projects:
+            raise RecoveryRequired('ordinary Project mutation remains unresolved')
+        if self.project.state_dir.exists():
+            for path in self.project.state_dir.iterdir():
+                if any(path.name == name or path.name.startswith(name + '.') for name in (
+                        'mutation-incomplete.json','session-recovery-pending.json',
+                        'retention-incomplete.json','build-pruning.json')):
+                    raise RecoveryRequired('ordinary Project recovery evidence remains')
+        # Until shared job routing is integrated, do not overlap ordinary jobs.
+        from .build_jobs import BuildJobs
+        jobs = BuildJobs(self.control)
+        if jobs.directory.exists():
+            for path in jobs.directory.iterdir():
+                if path.suffix != '.json':
+                    raise RecoveryRequired('partial ordinary build job evidence remains')
+                job = jobs.load('job:' + path.stem)
+                if job.get('process_cleanup_complete') is not True or job.get('resources_released') is not True:
+                    raise RecoveryRequired('ordinary build job still retained')
+        if jobs.resources.exists():
+            for path in jobs.resources.iterdir():
+                if path.suffix != '.json' or jobs.load('resource:' + path.stem).get('state') != 'released':
+                    raise RecoveryRequired('ordinary build resource still retained')
+
+    def _request(self, raw, request_id, operation):
+        request = canonical_request(self.project.path, raw, request_id)
+        wire_request(self.project.path, request, request_id, operation)
+        return request
+
+    def call(self, raw, request_id):
+        request = self._request(raw, request_id, 'call')
+        # Disabled locally before creating even the lock or local intent.
+        if not CLIENT_COMPLETE:
+            raise RecoveryRequired('shared finite-job port not yet reviewed; no isolated fallback')
+        self.project.require_state_allowed()
+        self.project._validate_controller_state()
+        with ProjectLock(self.project.lock_file, timeout_seconds=self.control.mutation_lock_timeout_seconds):
+            self._check_fences()
+            self._capabilities()
+            groups = self._groups(self._records())
+            rows = groups.get(request['root_id'], [])
+            previous = next((row for row in rows if row['request_id'] == request_id), None)
+            path = self.directory / (request_id + '.json')
+            if previous is not None:
+                if previous['request'] != request:
+                    raise RecoveryRequired('retained shared intent differs')
+                synchronize_directory(self.directory)
+                if previous['receipt'] is not None:
+                    return previous['receipt']
+                # Serialized status pending is the server's exact lifecycle
+                # roll-forward permission. Never applies to finite job starts.
+                observed = receipt(self._remote('status', request=request, request_id=request_id),
+                                   request, request_id, self.binding, status=True)
+                if observed['state'] == TERMINAL[request['operation']]:
+                    self._verify_terminal(request)
+                    previous['receipt'] = observed
+                    replace_json(path, previous)
+                    return observed
+                if observed['state'] not in ('absent','pending'):
+                    raise RecoveryRequired('shared operation still unresolved')
+            else:
+                for other in groups.values():
+                    if other is not rows and (other[-1]['request']['operation'] != 'release'
+                                               or other[-1]['receipt'] is None):
+                        raise RecoveryRequired('another shared root owns Project admission')
+                self._admit(rows, request)
+                if request['operation'] in ('workspace-release','integrate','release'):
+                    from .shared_jobs import SharedJobs
+                    SharedJobs(self.control).require_quiet(request['root_id'], success=request['operation']=='integrate')
+                previous = dict(schema=CONTRACT, request_id=request_id, request=request,
+                                sequence=len(rows),binding=self.binding,receipt=None)
+                replace_json(path, previous)
+            result = receipt(self._remote('call', request=request, request_id=request_id),
+                             request, request_id, self.binding)
+            self._verify_terminal(request)
+            previous['receipt'] = result
+            replace_json(path, previous)
+            return result
+
+    def _verify_terminal(self, request):
+        if request['operation']=='release':
+            result=self.root_status(request['root_id'])
+            if not cleanup_proven(result):
+                raise RecoveryRequired('privileged root release cleanup unproven')
+
+    def status(self, raw, request_id):
+        request = self._request(raw, request_id, 'status')
+        self.project.require_state_allowed()
+        self.project._validate_controller_state()
+        # Status never creates state or sends a mutating operation. A missing
+        # local row is not proof of protected root absence or safe reclamation.
+        records = self._records()
+        self._groups(records)
+        previous = next((row for row in records if row['request_id'] == request_id), None)
+        if previous is None:
+            return dict(request_id=request_id,root_id=request['root_id'],
+                        state='unresolved',binding=self.binding)
+        if previous['request'] != request:
+            raise RecoveryRequired('retained shared intent differs')
+        self._capabilities()
+        result = receipt(self._remote('status', request=request, request_id=request_id),
+                         request, request_id, self.binding, status=True)
+        if previous['receipt'] is not None and result != previous['receipt']:
+            raise RecoveryRequired('privileged status differs from terminal receipt')
+        return result
+
+    def root_status(self, root_id):
+        from .shared_protocol import hex_id
+        if not hex_id(root_id,32):
+            raise RuntimeOperationError('invalid shared root identity')
+        self.project.require_state_allowed()
+        self.project._validate_controller_state()
+        self._capabilities()
+        return root_status(self._remote('root_status',root_id=root_id),root_id,self.binding)
+
+    def reclamation_status(self, root_id):
+        """Evidence only; no local record removal or privileged forget."""
+        from .shared_jobs import SharedJobs
+        result=self.root_status(root_id)
+        rows=self._groups(self._records()).get(root_id,[])
+        if rows and (rows[-1]['request']['operation']!='release' or rows[-1]['receipt'] is None):
+            raise RecoveryRequired('local shared root release remains unresolved')
+        SharedJobs(self.control).require_quiet(root_id)
+        if not cleanup_proven(result):
+            raise RecoveryRequired('protected shared cleanup remains unresolved')
+        return result
