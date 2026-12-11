@@ -119,7 +119,7 @@ def canonical_request(project_root, raw, request_id):
     need(hex_id(request_id) and digest(raw) == request_id, 'shared request identity differs')
     state = project / 'state/image-build'
     if op == 'open':
-        need(raw['contract'] == CONTRACT and hex_id(raw['pipeline_id'])
+        need(raw['contract'] == CONTRACT and hex_id(raw['pipeline_id'], 32)
              and name(raw['attempt_id']) and hex_id(raw['compiler_generation'])
              and hex_id(raw['compiler_manifest_identity']), 'invalid shared compiler binding')
         need(raw['root_id'] == digest(dict(pipeline=raw['pipeline_id'],

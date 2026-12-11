@@ -1,0 +1,38 @@
+name: Shared compilation provisional lifecycle
+on:
+  pull_request:
+    paths:
+      - 'box-control/src/zog/box_control/shared_*.py'
+      - 'box-control/tests/test_shared_builds.py'
+      - '.github/workflows/shared-compilation.yml'
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/zog
+          ref: d47d86b363824c718d9c165124cb55bbed12e0f9
+          path: companions/zog
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: |
+          python -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
+          cp -a box-control/src/zog/box_control/. companions/zog/src/zog/box_control/
+      - name: Source-only provisional lifecycle and ordinary selected Project regressions
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src
+        run: |
+          python -m pytest -q -ra box-control/tests/test_shared_builds.py box-control/tests/test_selected_project_state.py
