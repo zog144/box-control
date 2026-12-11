@@ -26,14 +26,27 @@ jobs:
           ref: d47d86b363824c718d9c165124cb55bbed12e0f9
           path: companions/zog
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: 3f5e5ed48960ce72b729886dd8dbab906b1f3450
+          path: companions/root-control
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - run: |
           python -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
+          test "$(git -C companions/root-control rev-parse HEAD)" = 3f5e5ed48960ce72b729886dd8dbab906b1f3450
           cp -a box-control/src/zog/box_control/. companions/zog/src/zog/box_control/
+          cp -a companions/root-control/src/zog/root_control/. companions/zog/src/zog/root_control/
       - name: Source-only provisional lifecycle and ordinary selected Project regressions
         env:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src
         run: |
           python -m pytest -q -ra box-control/tests/test_shared_builds.py box-control/tests/test_selected_project_state.py
+      - name: Actual protected store and Unix socket, simulated finite-job mechanism
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests
+        run: |
+          sudo --preserve-env=PYTHONPATH "$(which python)" -B -m pytest -q -ra box-control/tests/test_shared_storage_pair.py
