@@ -571,3 +571,36 @@ def test_start_error_named_like_observation_is_not_replayed(fixture,monkeypatch)
     with pytest.raises(RecoveryRequired):
         submit(f,work)
     assert [op for op,_ in f.server.job_calls].count('start')==1
+
+def test_recovery_reconcile_requires_existing_intent(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    key=digest(work)
+    released=f.call(dict(operation='workspace-release',root_id=f.root,package='libpng',workspace_request=key))
+    req=dict(operation='integrate',root_id=f.root,package='libpng',index=0,prefix=[],
+        output=work['output'],result_identity='6'*64,
+        output_inventory=[dict(path='usr',kind='directory',mode=493)],
+        replacement={},workspace_release=digest(released))
+    before=f.server.calls.count('call')
+    with pytest.raises(RecoveryRequired,match='no retained integration intent'):
+        f.control.shared_reconcile_integration(req,digest(req))
+    assert f.server.calls.count('call')==before
+    f.server.foreign=True
+    with pytest.raises(RuntimeOperationError):f.call(req)
+    f.server.foreign=False
+    f.server.capabilities={}
+    before=f.server.calls.count('call')
+    with pytest.raises(RecoveryRequired,match='integration not accepted'):
+        f.control.shared_reconcile_integration(req,digest(req))
+    assert f.server.calls.count('call')==before
+    f.server.pending=True
+    f.server.root_state='ready';f.server.root_pending='f'*64
+    with pytest.raises(RecoveryRequired,match='pending integration identity differs'):
+        f.control.shared_reconcile_integration(req,digest(req))
+    assert f.server.calls.count('call')==before
+    f.server.root_pending=digest(req)
+    result=f.control.shared_reconcile_integration(req,digest(req))
+    assert result['state']=='integrated'
+    assert f.control.shared_reconcile_integration(req,digest(req))==result
+    assert f.server.calls.count('call')==before+1

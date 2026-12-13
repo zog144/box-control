@@ -500,6 +500,11 @@ class BoxControl:
         from .shared_builds import SharedBuilds
         return SharedBuilds(self).root_status(root_id)
 
+    def shared_reconcile_integration(self, request, request_id):
+        """Recover only an existing exact integration; never admit a new one."""
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).call(request,request_id,recovery_only=True)
+
     def shared_abandon_open(self, request, request_id):
         from .shared_builds import SharedBuilds
         return SharedBuilds(self).abandon_open(request,request_id)

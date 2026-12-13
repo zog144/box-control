@@ -198,8 +198,10 @@ class SharedBuilds:
         wire_request(self.project.path, request, request_id, operation)
         return request
 
-    def call(self, raw, request_id):
+    def call(self, raw, request_id, *, recovery_only=False):
         request = self._request(raw, request_id, 'call')
+        if recovery_only and request['operation']!='integrate':
+            raise RuntimeOperationError('exact retained integration required')
         # Disabled locally before creating even the lock or local intent.
         if not CLIENT_COMPLETE:
             raise RecoveryRequired('shared finite-job port not yet reviewed; no isolated fallback')
@@ -216,6 +218,8 @@ class SharedBuilds:
             previous = next((row for row in rows if row['request_id'] == request_id), None)
             path = self.directory / (request_id + '.json')
             recovering_integration = request['operation']=='integrate' and previous is not None
+            if recovery_only and not recovering_integration:
+                raise RecoveryRequired('no retained integration intent; recovery cannot admit work')
             if request['operation'] not in ('release','workspace-release') and not recovering_integration:
                 self._capabilities()
             if previous is not None:
@@ -248,6 +252,8 @@ class SharedBuilds:
                         # recovery mode to the same durable applying plan.
                         # No fallback to a new integration if it refuses.
                     elif observed['state']=='absent':
+                        if recovery_only:
+                            raise RecoveryRequired('integration not accepted; recovery cannot admit work')
                         self._capabilities()
                 if observed['state'] not in ('absent','pending'):
                     # The exact server deliberately reports unresolved for

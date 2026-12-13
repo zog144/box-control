@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,12 +32,17 @@ class CutTransport(RootControlSystemdTransport):
         super().__init__(path)
         self.cut=cut
         self.calls=[]
+        self.errors=[]
     def shared_build_call(self,operation,**kw):
         self.calls.append(operation)
         if self.cut==operation+'-before':
             self.cut=None
             raise OSError('request not sent')
-        result=super().shared_build_call(operation,**kw)
+        try:
+            result=super().shared_build_call(operation,**kw)
+        except Exception as exc:
+            self.errors.append((operation,str(exc)))
+            raise
         if self.cut==operation+'-after':
             self.cut=None
             raise OSError('response lost')
@@ -116,35 +122,70 @@ def test_actual_recovery_pair(cut,monkeypatch):
             transport=CutTransport(socketpath,cut)
             control=BoxControl(Project(f.project),systemd_transport=transport)
             def call(req):return control.shared_call(req,digest(req))
+            from zog.image_build.box_control_adapter import BoxControlExecutionAdapter
+            from zog.image_build.configuration import input_manifest
+            from zog.image_build.shared_compilation import abandon
+            adapter=BoxControlExecutionAdapter(control,startup_timeout_seconds=15,termination_grace_seconds=3,
+                wait_timeout_seconds=30,resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':128*1024*1024},
+                input_manifest_id=input_manifest)
+            attempt=f.project/'state/image-build/attempts'/f.attempt
+            producer_dir=attempt/'shared-compilation'
+            builder=SimpleNamespace(runner=SimpleNamespace(execute=adapter))
+            def binding_only():
+                save(producer_dir/'binding.json',{k:v for k,v in f.open.items() if k!='operation'})
+            def accepted_open(receipt):
+                binding_only()
+                save(producer_dir/'open.json',dict(schema=1,request=f.open,request_id=digest(f.open),receipt=receipt))
             if cut=='unpublished-release':
-                final=control.shared_abandon_open(f.open,digest(f.open))
+                binding_only()
+                # The real producer can abandon its binding before an open
+                # checkpoint or any local/protected open record exists.
+                os.kill(pid,signal.SIGTERM);os.waitpid(pid,0)
+                pid=daemon(recovery=True)
+                assert adapter.shared_root_contract is None
+                abandon(builder,attempt)
+                import json
+                final=json.loads((producer_dir/'release.json').read_text())['receipt']
                 assert final['state']=='released'
+                abandon(builder,attempt)
                 proof=control.shared_reclamation_status(f.rid)
                 assert proof['state']=='released' and proof['cleanup_verified'] and proof['footprint_absent']
                 assert proof['import_io'] is None and not f.root.exists()
                 with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
                 return
             if cut=='absent-opening':
-                proof=control.shared_abandon_unaccepted_open(f.open,digest(f.open))
-                assert proof['state']=='absent' and proof['cleanup_verified'] and proof['footprint_absent']
+                # Latest server requires a durable retired-open tombstone.
+                # Mere current absence must not authorize reclamation.
+                state=control.shared_root_status(f.rid)
+                assert not state['cleanup_verified'] and not state['footprint_absent']
                 assert not f.path.exists()
-                assert control.shared_reclamation_status(f.rid)==proof
+                with pytest.raises(RecoveryRequired,match='absence not established'):
+                    control.shared_abandon_unaccepted_open(f.open,digest(f.open))
+                final=control.shared_abandon_open(f.open,digest(f.open))
+                assert final['state']=='released'
+                proof=control.shared_reclamation_status(f.rid)
+                assert proof['state']=='released' and proof['cleanup_verified'] and proof['footprint_absent']
+                assert (f.path/'record.json').is_file()
                 with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
                 return
             if cut=='opening':
                 with pytest.raises(RecoveryRequired):call(f.open)
                 assert control.shared_root_status(f.rid)['state']=='opening'
                 original=(control.project.state_dir/'build-shared'/(digest(f.open)+'.json')).read_bytes()
-                release=dict(operation='release',root_id=f.rid,reason='abandoned')
-                with pytest.raises(RecoveryRequired,match='absence not established'):
-                    control.shared_abandon_unaccepted_open(f.open,digest(f.open))
-                assert call(release)['state']=='released'
+                binding_only()
+                save(producer_dir/'open.json',dict(schema=1,request=f.open,request_id=digest(f.open)))
+                os.kill(pid,signal.SIGTERM);os.waitpid(pid,0)
+                pid=daemon(recovery=True)
+                assert adapter.shared_root_contract is None
+                abandon(builder,attempt)
+                import json
+                assert json.loads((producer_dir/'release.json').read_text())['receipt']['state']=='released'
                 assert control.shared_reclamation_status(f.rid)['cleanup_verified']
                 assert control.shared_root_status(f.rid)['import_io'] is None
                 with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
                 assert (control.project.state_dir/'build-shared'/(digest(f.open)+'.json')).read_bytes()==original
                 return
-            call(f.open)
+            accepted_open(call(f.open))
             f.call=call
             package,workspace,_=f.workspace('alpha')
             key=digest(workspace);wid=key[:32]
@@ -155,7 +196,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
                 resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':128*1024*1024},
                 read_only_root=True,network_access=False)
-            if cut in ('producer','producer-cancel','applying-recovery','mount-readback'):
+            if cut in ('producer','producer-cancel','applying-recovery','mount-readback','recovery-mode'):
                 from zog.image_build.box_control_adapter import BoxControlExecutionAdapter
                 from zog.image_build.runner import BuildExecutionRequest
                 from zog.image_build.configuration import input_manifest
@@ -169,7 +210,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                     command=('/usr/bin/fixture',),environment={'PATH':'/usr/bin'},
                     working_directory='/image-build/source',timeout_seconds=20)
                 checkpoint=package/'build.controller.json'
-                if cut=='producer-cancel':
+                if cut in ('producer-cancel','recovery-mode'):
                     from zog.image_build.configuration import shared_input_binding
                     binding=shared_input_binding(request,checkpoint,control.project.state_dir)
                     from zog.box_control.shared_protocol import job_binding
@@ -177,16 +218,24 @@ def test_actual_recovery_pair(cut,monkeypatch):
                     saved=dict(binding=binding,shared_binding=job_binding(f.rid,key),
                                arguments=command,request_id=request_id,job_id=jid,resource_id=f.rid)
                     replace_json(checkpoint,saved)
-                    adapter.release_shared_workspace_jobs(package,abandon=True)
+                    if cut=='recovery-mode':
+                        os.kill(pid,signal.SIGTERM);os.waitpid(pid,0)
+                        pid=daemon(recovery=True)
+                        assert adapter.shared_root_contract is None
+                        with pytest.raises(RecoveryRequired):
+                            control.submit_shared_build_job(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
+                    abandon(builder,attempt)
                     row=control.inspect_shared_build_job(jid)
                     assert row['outcome']=='cancelled' and row['resources_released']
                     assert transport.calls.count('start')==0
                     if newer:
                         assert row['preparation_absent'] is True
                         assert 'prepare' not in transport.calls
-                    call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
-                    call(dict(operation='release',root_id=f.rid,reason='abandoned'))
-                    assert adapter.shared_reclamation_status(f.rid)['cleanup_verified']
+                    proof=adapter.shared_reclamation_status(f.rid)
+                    assert proof['cleanup_verified'] and proof['footprint_absent']
+                    assert (f.path/'record.json').is_file()
+                    assert control.refresh_shared_build_job(jid)['shared_terminal']==row['shared_terminal']
+                    assert (producer_dir/'release.json').is_file()
                     return
                 result=adapter.execute_for_attempt(request,checkpoint)
                 assert result.exit_code==0 and result.cleanup_complete
@@ -219,12 +268,14 @@ def test_actual_recovery_pair(cut,monkeypatch):
                         fresh.issue_shared_build_request_id(root_id=f.rid,workspace_request=key)
                     # Same request, exact durable pending key, no fresh
                     # execution capability, no second compiler import.
-                    assert call(req)['state']=='integrated'
+                    assert control.shared_reconcile_integration(req,digest(req))['state']=='integrated'
                     assert f.record()['pending'] is None
                     assert len(f.record()['prefix'])==1
                     assert f.record()['io']['completed_full_imports']==1
                     assert (f.root/'usr/bin/alpha').read_text()=='alpha'
-                    assert call(req)['state']=='integrated'
+                    assert control.shared_reconcile_integration(req,digest(req))['state']=='integrated'
+                if cut=='mount-readback':
+                    assert ('observe','live shared child mount readback disappeared') in transport.errors
                 call(dict(operation='release',root_id=f.rid,reason='abandoned'))
                 proof=adapter.shared_reclamation_status(f.rid)
                 assert proof['cleanup_verified'] and proof['footprint_absent']
