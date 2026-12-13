@@ -43,12 +43,12 @@ class CutTransport(RootControlSystemdTransport):
         return result
 
 
-@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','producer'])
+@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','absent-opening','start-after','producer'])
 def test_actual_recovery_pair(cut,monkeypatch):
     monkeypatch.setattr(shared_builds,'CLIENT_COMPLETE',True)
     with tempfile.TemporaryDirectory(dir='/var/lib',prefix='zog-shared-recovery-') as temp:
         f=Fixture(Path(temp),'development')
-        c=f.project/'fixture.c';c.write_text('#include <unistd.h>\nint main(void){sleep(1);return 0;}')
+        c=f.project/'fixture.c';c.write_text('#include <unistd.h>\nint main(void){sleep(3);return 0;}')
         subprocess.run(['gcc','-static','-O2',str(c),'-o',str(f.source/'usr/bin/fixture')],check=True)
         f.original=rows(f.source,True);f.manifest['outputs']=f.original
         save(f.source.parent/'manifest.json',f.manifest)
@@ -84,6 +84,13 @@ def test_actual_recovery_pair(cut,monkeypatch):
             transport=CutTransport(socketpath,cut)
             control=BoxControl(Project(f.project),systemd_transport=transport)
             def call(req):return control.shared_call(req,digest(req))
+            if cut=='absent-opening':
+                proof=control.shared_abandon_unaccepted_open(f.open,digest(f.open))
+                assert proof['state']=='absent' and proof['cleanup_verified'] and proof['footprint_absent']
+                assert not f.path.exists()
+                assert control.shared_reclamation_status(f.rid)==proof
+                with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
+                return
             if cut=='opening':
                 with pytest.raises(RecoveryRequired):call(f.open)
                 assert control.shared_root_status(f.rid)['state']=='opening'
@@ -142,10 +149,20 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 with pytest.raises(RecoveryRequired):
                     control.submit_shared_build_job(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
                 row=fresh.cancel_shared_build_job(jid)
-            assert row['outcome']=='cancelled' and row['cancel_not_started_proven']
+            if cut=='start-after':
+                deadline=time.monotonic()+15
+                while not row['process_cleanup_complete']:
+                    assert time.monotonic()<deadline
+                    time.sleep(.1)
+                    row=fresh.refresh_shared_build_job(jid)
+                assert row['outcome']=='cancelled' and row['invocation_id']
+                assert row['shared_terminal']['success'] is False
+                assert not row.get('cancel_not_started_proven')
+            else:
+                assert row['outcome']=='cancelled' and row['cancel_not_started_proven']
+                assert row['shared_terminal']=={'success':False,'reason':'not-started'}
+                assert 'cgroup_io' not in row
             assert row['process_cleanup_complete'] and not row['resources_released']
-            assert row['shared_terminal']=={'success':False,'reason':'not-started'}
-            assert 'cgroup_io' not in row
             fresh.release_shared_build_job(jid)
             call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
             call(dict(operation='release',root_id=f.rid,reason='abandoned'))
@@ -153,7 +170,19 @@ def test_actual_recovery_pair(cut,monkeypatch):
             result=fresh.shared_reclamation_status(f.rid)
             assert result['cleanup_verified'] and result['footprint_absent']
             assert result['jobs'][0]['terminal']==row['shared_terminal']
-            assert transport.calls.count('start')==(1 if cut=='start-before' else 0)
+            assert transport.calls.count('start')==(1 if cut in ('start-before','start-after') else 0)
             assert not f.root.exists()
         finally:
             os.kill(pid,signal.SIGTERM);os.waitpid(pid,0)
+            # Emergency fixture-only cleanup after an assertion. Never
+            # count it as evidence of successful supported recovery.
+            for side in (f.path/'shared-jobs').glob('*.json'):
+                unit=f'zog-{f.project.name}-build{side.stem}'
+                for suffix in ('.service','.slice'):
+                    subprocess.run(['systemctl','stop',unit+suffix],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    subprocess.run(['systemctl','reset-failed',unit+suffix],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            anchor=approvals/'workspace-anchors'
+            if anchor.exists():
+                for target in sorted(anchor.rglob('*'),key=lambda x:len(x.parts),reverse=True):
+                    if target.name in ('source','output') and e.SharedExecution._mount_row(target):
+                        subprocess.run(['umount',str(target)],check=True)

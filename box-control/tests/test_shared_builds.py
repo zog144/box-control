@@ -29,6 +29,8 @@ class Server:
         self.cleaned=set()
         self.cancelled=set()
         self.prepare_loss=None
+        self.observe_unavailable=0
+        self.root_state='released'
         self.foreign = False
         self.capabilities = CAPABILITIES
 
@@ -37,7 +39,7 @@ class Server:
         if operation == 'capabilities':
             return self.capabilities
         if operation=='root_status':
-            return dict(root_id=kw['root_id'],state='released',binding=shared_builds.SharedBuilds(SimpleNamespace(project=Project(project_root),systemd_transport=self)).binding,pending=None,prefix=[],import_io=None,integrations=[],footprint_absent=True,jobs=[],cleanup_verified=True)
+            return dict(root_id=kw['root_id'],state=self.root_state,binding=shared_builds.SharedBuilds(SimpleNamespace(project=Project(project_root),systemd_transport=self)).binding,pending=None,prefix=[],import_io=None,integrations=[],footprint_absent=True,jobs=[],cleanup_verified=True)
         request, key = kw['request'], kw['request_id']
         binding = shared_builds.SharedBuilds(SimpleNamespace(
             project=Project(project_root),systemd_transport=self)).binding
@@ -73,6 +75,9 @@ class Server:
                 raise OSError('lost start response')
             return {}
         if operation=='observe':
+            if self.observe_unavailable:
+                self.observe_unavailable-=1
+                raise RuntimeOperationError('live build child PID/cgroup unavailable')
             if job_id in self.cleaned:
                 terminal=(dict(success=False,reason='not-started') if job_id not in self.started else
                     dict(invocation_id='a'*32,boot_id='b'*32,success=job_id not in self.cancelled))
@@ -401,3 +406,25 @@ def test_cancel_producer_checkpoint_before_local_job(fixture,monkeypatch):
     assert f.control.submit_shared_build_job(request_id=token,root_id=f.root,
             workspace_request=key,**command(f,work))==row
     assert not f.server.started
+
+def test_observe_only_transient_retry(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    f.server.observe_unavailable=2
+    row=submit(f,work)
+    assert row['outcome']=='success'
+    assert [op for op,_ in f.server.job_calls].count('start')==1
+    assert [op for op,_ in f.server.job_calls].count('observe')==4
+
+def test_absent_open_abandonment_retains_explicit_proof(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.server.root_state='absent'
+    result=f.control.shared_abandon_unaccepted_open(f.opened,digest(f.opened))
+    assert result['state']=='absent' and result['cleanup_verified']
+    assert f.control.shared_reclamation_status(f.root)==result
+    assert not f.server.results
+    with pytest.raises(RecoveryRequired,match='no import replay'):
+        f.call(f.opened)
+    f.control.issue_build_request_id()

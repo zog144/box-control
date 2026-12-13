@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/image-build
-          ref: 38681825dbedf07c50d8060e4fdc922230689289
+          ref: 19892ce7fc6fbbd482f7ec0594426d608c83610f
           path: companions/image-build
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -47,7 +47,7 @@ jobs:
           test "$(git -C companions/root-control rev-parse HEAD)" = 770f28254518cd2af07d9fcff1c60e7024005bfb
           cp -a box-control/src/zog/box_control/. companions/zog/src/zog/box_control/
           cp -a companions/root-control/src/zog/root_control/. companions/zog/src/zog/root_control/
-          test "$(git -C companions/image-build rev-parse HEAD)" = 38681825dbedf07c50d8060e4fdc922230689289
+          test "$(git -C companions/image-build rev-parse HEAD)" = 19892ce7fc6fbbd482f7ec0594426d608c83610f
           cp -a companions/image-build/src/zog/image_build/. companions/zog/src/zog/image_build/
       - name: Source-only provisional lifecycle and ordinary selected Project regressions
         env:

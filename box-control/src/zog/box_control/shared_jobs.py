@@ -4,6 +4,7 @@ Separate metadata store, separate privileged RPC, no isolated resource
 registration or root copy. The shared lifecycle ledger is the durable fence.
 """
 from contextlib import contextmanager
+import time
 from .build_jobs import BuildJobs
 from .durability import synchronize_directory
 from .errors import RecoveryRequired, RuntimeOperationError
@@ -96,11 +97,22 @@ class SharedJobs(BuildJobs):
             raise RecoveryRequired('shared command intent differs')
         if operation=='cancel' and getattr(self,'_cancel_already_reconciled',False):
             return None
-        try:
-            result=self.transport.shared_build_call(operation,project_root=self.project.path,
-                **row['shared_binding'],job_id=row['job_id'],request_id=row['request_id'],**kwargs)
-        except Exception as exc:
-            raise RecoveryRequired('shared job mechanism unresolved; preserve original intent') from exc
+        # PID1 may briefly have neither a readable child nor a settled
+        # terminal observation during exit. Only this exact observation error
+        # is retryable here; no prepare/start/cancel/cleanup redispatch.
+        for attempt in range(6):
+            try:
+                result=self.transport.shared_build_call(operation,project_root=self.project.path,
+                    **row['shared_binding'],job_id=row['job_id'],request_id=row['request_id'],**kwargs)
+                break
+            except RuntimeOperationError as exc:
+                if (operation=='observe' and str(exc)=='live build child PID/cgroup unavailable'
+                        and attempt<5):
+                    time.sleep(.1)
+                    continue
+                raise RecoveryRequired('shared job mechanism unresolved; preserve original intent') from exc
+            except Exception as exc:
+                raise RecoveryRequired('shared job mechanism unresolved; preserve original intent') from exc
         if operation=='prepare':
             if (type(result) is not dict or result.get('request')!=row['request']
                     or result.get('shared_binding')!=row['shared_binding']
@@ -323,6 +335,14 @@ class SharedJobs(BuildJobs):
     def retain_observation(self, raw, observed):
         # Exact privileged per-job accounting must be saved before cleanup.
         # No synthetic zero for a missing counter.
+        terminal=observed.get('shared_terminal',observed.get('terminal'))
+        if terminal is not None:
+            if (type(terminal) is not dict or
+                    (terminal!={'success':False,'reason':'not-started'} and
+                     (terminal.get('boot_id')!=str(raw['boot_id']).replace('-','')
+                      or not hex_id(terminal.get('invocation_id'),32)
+                      or terminal['invocation_id']!=(observed.get('invocation_id') or raw.get('invocation_id'))))):
+                raise RecoveryRequired('foreign shared terminal observation')
         for key,target in (('shared_io','shared_io'),('io','shared_io'),
                            ('last_live_io','last_live_io'),('final_slice_io','final_slice_io'),
                            ('shared_terminal','shared_terminal'),('terminal','shared_terminal')):
@@ -341,5 +361,5 @@ class SharedJobs(BuildJobs):
             raw['cgroup_io']=evidence
         # Historical final slice is a distinct sample; don't substitute
         # zeros or rewrite earlier raw cgroup evidence if unavailable.
-        if observed.get('cgroup_empty') is True and observed.get('active_state') in ('inactive','failed'):
-            self.save(raw)
+        # BuildJobs saves validated evidence before cleanup; historical paths
+        # save after their exact terminal identity checks. Do not write early.

@@ -34,8 +34,9 @@ class SharedBuilds:
                 if path.suffix != '.json':
                     raise RecoveryRequired('partial shared record publication remains')
                 raw = json.loads(path.read_text())
-                if (type(raw) is not dict or set(raw) != {
-                    'schema','request_id','request','sequence','binding','receipt'}
+                if (type(raw) is not dict or set(raw) not in ({
+                    'schema','request_id','request','sequence','binding','receipt'},
+                    {'schema','request_id','request','sequence','binding','receipt','absence_proof'})
                     or raw['schema'] != CONTRACT or raw['request_id'] != path.stem
                     or raw['binding'] != self.binding
                     or type(raw['sequence']) is not int or raw['sequence'] < 0):
@@ -43,10 +44,27 @@ class SharedBuilds:
                 request = canonical_request(self.project.path, raw['request'], path.stem)
                 if raw['receipt'] is not None:
                     receipt(raw['receipt'], request, path.stem, self.binding)
+                if 'absence_proof' in raw:
+                    if (raw['receipt'] is not None or request['operation']!='release'
+                            or request['reason']!='abandoned'
+                            or not self._unaccepted(root_status(raw['absence_proof'],request['root_id'],self.binding))):
+                        raise RecoveryRequired('invalid unaccepted-opening abandonment proof')
                 result.append(raw)
         except (OSError, ValueError, KeyError, TypeError, RuntimeOperationError) as exc:
             raise RecoveryRequired('cannot establish shared ledger custody') from exc
         return result
+
+    @staticmethod
+    def _unaccepted(result):
+        return (result['state']=='absent' and cleanup_proven(result)
+                and not result['jobs'] and not result['prefix']
+                and result['import_io'] is None and not result['integrations'])
+
+    @staticmethod
+    def _closed(rows):
+        last=rows[-1]
+        return (last['request']['operation']=='release' and
+                (last['receipt'] is not None or 'absence_proof' in last))
 
     def _groups(self, records):
         groups = {}
@@ -67,7 +85,7 @@ class SharedBuilds:
             return
         for rows in self._groups(self._records()).values():
             last = rows[-1]
-            if last['request']['operation'] != 'release' or last['receipt'] is None:
+            if not self._closed(rows):
                 raise RecoveryRequired('shared compilation owns Project admission')
 
     def _admit(self, rows, request):
@@ -197,6 +215,8 @@ class SharedBuilds:
                 if (request['operation']=='open' and previous['receipt'] is None
                         and len(rows)>1):
                     raise RecoveryRequired('interrupted shared opening is being abandoned; no import replay')
+                if 'absence_proof' in previous:
+                    raise RecoveryRequired('opening abandoned without accepted import; read absence proof')
                 if previous['receipt'] is not None:
                     return previous['receipt']
                 # Serialized status pending is the server's exact lifecycle
@@ -212,8 +232,7 @@ class SharedBuilds:
                     raise RecoveryRequired('shared operation still unresolved')
             else:
                 for other in groups.values():
-                    if other is not rows and (other[-1]['request']['operation'] != 'release'
-                                               or other[-1]['receipt'] is None):
+                    if other is not rows and not self._closed(other):
                         raise RecoveryRequired('another shared root owns Project admission')
                 self._admit(rows, request)
                 if request['operation'] in ('workspace-release','integrate','release'):
@@ -270,9 +289,58 @@ class SharedBuilds:
         from .shared_jobs import SharedJobs
         result=self.root_status(root_id)
         rows=self._groups(self._records()).get(root_id,[])
-        if rows and (rows[-1]['request']['operation']!='release' or rows[-1]['receipt'] is None):
+        if rows and not self._closed(rows):
             raise RecoveryRequired('local shared root release remains unresolved')
         SharedJobs(self.control).require_quiet(root_id)
         if not cleanup_proven(result):
             raise RecoveryRequired('protected shared cleanup remains unresolved')
         return result
+
+    def abandon_unaccepted_open(self, raw, request_id):
+        """Explicit local disposition, not a fabricated privileged release receipt.
+
+        If no protected opening was ever accepted, retain both producer open
+        intent and abandonment intent. Only exact authoritative absence closes
+        this ledger. If the daemon has an opening record, use ordinary release.
+        """
+        request=self._request(raw,request_id,'call')
+        if request['operation']!='open':
+            raise RuntimeOperationError('exact original shared open intent required')
+        if not CLIENT_COMPLETE:
+            raise RecoveryRequired('shared finite-job port not yet reviewed; no isolated fallback')
+        self.project.require_state_allowed()
+        self.project._validate_controller_state()
+        rid=request['root_id']
+        release=dict(operation='release',root_id=rid,reason='abandoned')
+        key=digest(release)
+        with ProjectLock(self.project.lock_file,timeout_seconds=self.control.mutation_lock_timeout_seconds):
+            self._check_fences()
+            self._capabilities()
+            groups=self._groups(self._records())
+            rows=groups.get(rid,[])
+            if any(other is not rows and not self._closed(other) for other in groups.values()):
+                raise RecoveryRequired('another shared root owns Project admission')
+            if rows and (len(rows)>2 or rows[0]['request']!=request or rows[0]['receipt'] is not None
+                         or (len(rows)==2 and (rows[1]['request']!=release or rows[1]['receipt'] is not None))):
+                raise RecoveryRequired('opening is not an unaccepted abandonment candidate')
+            from .shared_jobs import SharedJobs
+            if any(row['shared_binding']['root_id']==rid for row in SharedJobs(self.control).records()):
+                raise RecoveryRequired('shared job evidence retains opening')
+            if not rows:
+                first=dict(schema=CONTRACT,request_id=request_id,request=request,sequence=0,
+                           binding=self.binding,receipt=None)
+                replace_json(self.directory/(request_id+'.json'),first)
+                rows=[first]
+            if len(rows)==1:
+                second=dict(schema=CONTRACT,request_id=key,request=release,sequence=1,
+                            binding=self.binding,receipt=None)
+                replace_json(self.directory/(key+'.json'),second)
+            else:
+                second=rows[1]
+                synchronize_directory(self.directory)
+            result=self.root_status(rid)
+            if not self._unaccepted(result):
+                raise RecoveryRequired('unaccepted opening absence not established; retain abandonment intent')
+            second['absence_proof']=result
+            replace_json(self.directory/(key+'.json'),second)
+            return result
