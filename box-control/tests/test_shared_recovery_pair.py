@@ -130,7 +130,18 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 input_manifest_id=input_manifest)
             attempt=f.project/'state/image-build/attempts'/f.attempt
             producer_dir=attempt/'shared-compilation'
-            builder=SimpleNamespace(runner=SimpleNamespace(execute=adapter))
+            builder=SimpleNamespace(runner=SimpleNamespace(execute=adapter),state=control.project.state_dir)
+            def reclaim(packages):
+                from zog.image_build.cleanup import _shared_release_proof
+                record=dict(pipeline_id=f.open['pipeline_id'],selection=str(f.source.parent),
+                            policy=dict(controller=builder.runner.execute.configuration()))
+                # The actual producer proof routine correlates the original
+                # receipts and retained jobs; no ledger deletion, no mock proof.
+                proof=_shared_release_proof(builder,attempt,record,control,packages)
+                assert proof['root_id']==f.rid
+                assert (f.path/'record.json').is_file()
+                assert (producer_dir/'release.json').is_file()
+                return proof
             def binding_only():
                 save(producer_dir/'binding.json',{k:v for k,v in f.open.items() if k!='operation'})
             def accepted_open(receipt):
@@ -151,6 +162,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 proof=control.shared_reclamation_status(f.rid)
                 assert proof['state']=='released' and proof['cleanup_verified'] and proof['footprint_absent']
                 assert proof['import_io'] is None and not f.root.exists()
+                assert not reclaim([])['jobs']
                 with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
                 return
             if cut=='absent-opening':
@@ -182,6 +194,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 assert json.loads((producer_dir/'release.json').read_text())['receipt']['state']=='released'
                 assert control.shared_reclamation_status(f.rid)['cleanup_verified']
                 assert control.shared_root_status(f.rid)['import_io'] is None
+                assert not reclaim([])['jobs']
                 with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
                 assert (control.project.state_dir/'build-shared'/(digest(f.open)+'.json')).read_bytes()==original
                 return
@@ -235,7 +248,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                     assert proof['cleanup_verified'] and proof['footprint_absent']
                     assert (f.path/'record.json').is_file()
                     assert control.refresh_shared_build_job(jid)['shared_terminal']==row['shared_terminal']
-                    assert (producer_dir/'release.json').is_file()
+                    assert reclaim([package])['jobs']=={jid:request_id}
                     return
                 result=adapter.execute_for_attempt(request,checkpoint)
                 assert result.exit_code==0 and result.cleanup_complete
@@ -247,7 +260,10 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 assert row['final_slice_io']['available'] is True
                 assert not (f.source.parent/'controller-resources.json').exists()
                 adapter.release_shared_workspace_jobs(package)
-                released=call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
+                release_req=dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key)
+                released=call(release_req)
+                save(package/'shared-workspace-release.json',dict(schema=1,request=release_req,
+                    request_id=digest(release_req),receipt=released))
                 if cut=='applying-recovery':
                     write(package/'output/usr/bin/alpha','alpha')
                     import json
@@ -259,6 +275,8 @@ def test_actual_recovery_pair(cut,monkeypatch):
                         output_inventory=output['outputs'],
                         replacement={'policy':s.REPLACEMENT,'packages':{'alpha':f.manifest['packages']['alpha']['identity']}},
                         workspace_release=s.digest(released))
+                    integration_path=producer_dir/'integration-000000.json'
+                    save(integration_path,dict(schema=1,request=req,request_id=digest(req)))
                     with pytest.raises(RecoveryRequired):call(req)
                     assert os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])==73
                     pid=daemon(recovery=True)
@@ -268,7 +286,9 @@ def test_actual_recovery_pair(cut,monkeypatch):
                         fresh.issue_shared_build_request_id(root_id=f.rid,workspace_request=key)
                     # Same request, exact durable pending key, no fresh
                     # execution capability, no second compiler import.
-                    assert control.shared_reconcile_integration(req,digest(req))['state']=='integrated'
+                    integrated=control.shared_reconcile_integration(req,digest(req))
+                    assert integrated['state']=='integrated'
+                    save(integration_path,dict(schema=1,request=req,request_id=digest(req),receipt=integrated))
                     assert f.record()['pending'] is None
                     assert len(f.record()['prefix'])==1
                     assert f.record()['io']['completed_full_imports']==1
@@ -276,12 +296,15 @@ def test_actual_recovery_pair(cut,monkeypatch):
                     assert control.shared_reconcile_integration(req,digest(req))['state']=='integrated'
                 if cut=='mount-readback':
                     assert ('observe','live shared child mount readback disappeared') in transport.errors
-                call(dict(operation='release',root_id=f.rid,reason='abandoned'))
+                # Use the actual producer recovery port for final release,
+                # including after roll-forward in recovery-only daemon mode.
+                abandon(builder,attempt)
                 proof=adapter.shared_reclamation_status(f.rid)
                 assert proof['cleanup_verified'] and proof['footprint_absent']
                 assert (f.path/'record.json').is_file()
                 assert control.inspect_shared_build_job(saved['job_id'])['resources_released']
                 assert control.refresh_shared_build_job(saved['job_id'])['shared_terminal']==row['shared_terminal']
+                assert reclaim([package])['jobs']=={saved['job_id']:saved['request_id']}
                 assert transport.calls.count('start')==1
                 return
             fresh=BoxControl(Project(f.project),systemd_transport=transport)

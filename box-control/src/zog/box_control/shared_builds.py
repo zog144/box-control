@@ -217,6 +217,11 @@ class SharedBuilds:
             rows = groups.get(request['root_id'], [])
             previous = next((row for row in rows if row['request_id'] == request_id), None)
             path = self.directory / (request_id + '.json')
+            # Refuse a retired opening before consulting even the remote
+            # capability. Recovery mode cannot reopen it, nor can enabled mode.
+            if (previous is not None and request['operation']=='open'
+                    and previous['receipt'] is None and len(rows)>1):
+                raise RecoveryRequired('interrupted shared opening is being abandoned; no import replay')
             recovering_integration = request['operation']=='integrate' and previous is not None
             if recovery_only and not recovering_integration:
                 raise RecoveryRequired('no retained integration intent; recovery cannot admit work')
@@ -226,9 +231,6 @@ class SharedBuilds:
                 if previous['request'] != request:
                     raise RecoveryRequired('retained shared intent differs')
                 synchronize_directory(self.directory)
-                if (request['operation']=='open' and previous['receipt'] is None
-                        and len(rows)>1):
-                    raise RecoveryRequired('interrupted shared opening is being abandoned; no import replay')
                 if 'absence_proof' in previous:
                     raise RecoveryRequired('opening abandoned without accepted import; read absence proof')
                 if previous['receipt'] is not None:
