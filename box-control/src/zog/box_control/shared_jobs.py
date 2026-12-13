@@ -140,6 +140,32 @@ class SharedJobs(BuildJobs):
         # from starting observes, never dispatches another start.
         return self.refresh(job_id)
 
+    def cancel_request(self, request_id, request, root_id, workspace_request):
+        binding=self._workspace(root_id,workspace_request)
+        request=canonical_job(request,binding)
+        job_id=self.job_id(request_id)
+        entity='job:'+job_id
+        if self.path(entity).exists():
+            raw=self.load(entity)
+            if raw['request']!=request or raw['shared_binding']!=binding:
+                raise RecoveryRequired('shared cancellation checkpoint differs')
+            synchronize_directory(self.directory)
+            return self.cancel(job_id)
+        self.validate_id(request_id)
+        for raw in self.records():
+            if raw['shared_binding']['root_id']==root_id and not raw['process_cleanup_complete']:
+                raise RecoveryRequired('another shared job writer remains unresolved')
+        # This is cancellation intent, not execution admission. Persist it
+        # before even reconciling preparation; never call submit or start.
+        raw=dict(schema=1,execution_contract=CONTRACT,entity=entity,job_id=job_id,
+            request_id=request_id,request=request,shared_binding=binding,peer_binding=self.shared.binding,
+            runtime_id='build-'+job_id,state='cancelling',outcome=None,error=None,
+            invocation_id=None,journal_reference=None,exit_code=None,signal=None,
+            process_cleanup_complete=False,resources_released=False,completed_at=None,
+            boot_id=self.control.boot_id_provider(),cancel_requested=True,cancel_before_start=True)
+        self.save(raw)
+        return self._cancel_recovery(raw)
+
     def operate(self, operation, job_id):
         raw=self.load('job:'+job_id)
         # The daemon retains cleaned observation even after integration/root
@@ -229,6 +255,10 @@ class SharedJobs(BuildJobs):
             try:
                 return self._cancel_unstarted(raw)
             except RecoveryRequired:
+                # A completed absence acknowledgement is already durable;
+                # a later cleanup/readback failure must not erase it.
+                if raw.get('cancel_not_started_proven'):
+                    raise
                 raw.update(state='unknown',outcome='unknown',
                            error='attempted shared build outcome unknown')
                 self.save(raw)

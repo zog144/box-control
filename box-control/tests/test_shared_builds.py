@@ -283,7 +283,7 @@ def test_shared_job_completion_and_release_fence(fixture,monkeypatch):
         f.call(release)
     f.control.release_shared_build_job(row['job_id'])
     f.call(release)
-    assert [op for op,_ in f.server.job_calls]==['prepare','start','observe','cleanup']
+    assert [op for op,_ in f.server.job_calls]==['prepare','start','observe','cleanup','observe','observe']
     assert not (f.project.state_dir/'build-resource').exists()
     assert not (f.project.state_dir/'build-job').exists()
 
@@ -387,3 +387,17 @@ def test_abandon_interrupted_open_never_recopies(fixture,monkeypatch):
     with pytest.raises(RecoveryRequired,match='no import replay'):f.call(f.opened)
     assert (f.project.state_dir/'build-shared'/(digest(f.opened)+'.json')).read_bytes()==original
     assert f.control.shared_reclamation_status(f.root)['cleanup_verified']
+
+def test_cancel_producer_checkpoint_before_local_job(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    key=digest(work)
+    token=f.control.issue_shared_build_request_id(root_id=f.root,workspace_request=key)
+    row=f.control.cancel_shared_build_request(request_id=token,root_id=f.root,
+            workspace_request=key,**command(f,work))
+    assert row['outcome']=='cancelled' and row['cancel_not_started_proven']
+    assert not f.server.started
+    assert f.control.submit_shared_build_job(request_id=token,root_id=f.root,
+            workspace_request=key,**command(f,work))==row
+    assert not f.server.started

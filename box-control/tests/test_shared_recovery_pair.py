@@ -43,12 +43,12 @@ class CutTransport(RootControlSystemdTransport):
         return result
 
 
-@pytest.mark.parametrize('cut',['prepare-before','prepare-after','start-before','opening'])
+@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','producer'])
 def test_actual_recovery_pair(cut,monkeypatch):
     monkeypatch.setattr(shared_builds,'CLIENT_COMPLETE',True)
     with tempfile.TemporaryDirectory(dir='/var/lib',prefix='zog-shared-recovery-') as temp:
         f=Fixture(Path(temp),'development')
-        c=f.project/'fixture.c';c.write_text('int main(void){return 0;}')
+        c=f.project/'fixture.c';c.write_text('#include <unistd.h>\nint main(void){sleep(1);return 0;}')
         subprocess.run(['gcc','-static','-O2',str(c),'-o',str(f.source/'usr/bin/fixture')],check=True)
         f.original=rows(f.source,True);f.manifest['outputs']=f.original
         save(f.source.parent/'manifest.json',f.manifest)
@@ -106,10 +106,42 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
                 resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':128*1024*1024},
                 read_only_root=True,network_access=False)
-            with pytest.raises(RecoveryRequired):
-                control.submit_shared_build_job(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
+            if cut=='producer':
+                from zog.image_build.box_control_adapter import BoxControlExecutionAdapter
+                from zog.image_build.runner import BuildExecutionRequest
+                from zog.image_build.configuration import input_manifest
+                binding=f.project/'state/image-build/attempts'/f.attempt/'shared-compilation'/'binding.json'
+                save(binding,{k:v for k,v in f.open.items() if k!='operation'})
+                receipt=call(workspace)
+                save(package/'shared-workspace.json',dict(schema=1,request=workspace,request_id=key,receipt=receipt))
+                adapter=BoxControlExecutionAdapter(control,startup_timeout_seconds=15,termination_grace_seconds=3,
+                    wait_timeout_seconds=30,resource_limits=command['resource_limits'],input_manifest_id=input_manifest)
+                request=BuildExecutionRequest(root=f.source,source=package/'source',output=package/'output',
+                    command=('/usr/bin/fixture',),environment={'PATH':'/usr/bin'},
+                    working_directory='/image-build/source',timeout_seconds=20)
+                checkpoint=package/'build.controller.json'
+                result=adapter.execute_for_attempt(request,checkpoint)
+                assert result.exit_code==0 and result.cleanup_complete
+                assert adapter.execute_for_attempt(request,checkpoint)==result
+                import json
+                saved=json.loads(checkpoint.read_text())
+                row=control.inspect_shared_build_job(saved['job_id'])
+                assert row['resources_released'] and row['process_cleanup_complete']
+                assert row['final_slice_io']['available'] is True
+                assert not (f.source.parent/'controller-resources.json').exists()
+                adapter.release_shared_workspace_jobs(package)
+                call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
+                call(dict(operation='release',root_id=f.rid,reason='abandoned'))
+                assert adapter.shared_reclamation_status(f.rid)['cleanup_verified']
+                assert transport.calls.count('start')==1
+                return
             fresh=BoxControl(Project(f.project),systemd_transport=transport)
-            row=fresh.cancel_shared_build_job(jid)
+            if cut=='checkpoint-only':
+                row=fresh.cancel_shared_build_request(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
+            else:
+                with pytest.raises(RecoveryRequired):
+                    control.submit_shared_build_job(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
+                row=fresh.cancel_shared_build_job(jid)
             assert row['outcome']=='cancelled' and row['cancel_not_started_proven']
             assert row['process_cleanup_complete'] and not row['resources_released']
             assert row['shared_terminal']=={'success':False,'reason':'not-started'}
