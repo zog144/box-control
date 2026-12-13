@@ -25,6 +25,10 @@ class Server:
         self.start_lost = False
         self.live = False
         self.jobs = {}
+        self.started=set()
+        self.cleaned=set()
+        self.cancelled=set()
+        self.prepare_loss=None
         self.foreign = False
         self.capabilities = CAPABILITIES
 
@@ -53,13 +57,27 @@ class Server:
         self.job_calls.append((operation,job_id))
         assert workspace_id==workspace_request[:32]
         if operation=='prepare':
+            if self.prepare_loss=='before':
+                self.prepare_loss=None
+                raise OSError('prepare not accepted')
             self.jobs[job_id]=kw['request']
-            return dict(unit_name='unit-'+job_id,slice_name='slice-'+job_id,resolved_executable='/bin/cc')
+            if self.prepare_loss=='after':
+                self.prepare_loss=None
+                raise OSError('lost prepare reply')
+            return dict(unit_name='unit-'+job_id,slice_name='slice-'+job_id,resolved_executable='/bin/cc',
+                request=kw['request'],request_id=request_id,
+                shared_binding=dict(root_id=root_id,workspace_id=workspace_id,workspace_request=workspace_request))
         if operation=='start':
+            self.started.add(job_id)
             if self.start_lost:
                 raise OSError('lost start response')
             return {}
         if operation=='observe':
+            if job_id in self.cleaned:
+                terminal=(dict(success=False,reason='not-started') if job_id not in self.started else
+                    dict(invocation_id='a'*32,boot_id='b'*32,success=job_id not in self.cancelled))
+                return dict(exists=False,terminal=terminal,io=None,last_live_io=None,
+                            final_slice_io=dict(available=True,devices={},manager_read_bytes=0,manager_write_bytes=0))
             if self.start_lost:
                 return dict(exists=False)
             return dict(exists=True,transient=True,invocation_id='a'*32,
@@ -68,8 +86,12 @@ class Server:
                 result='success',cgroup_io=dict(job_id=job_id,boot_id='b'*32,
                     invocation_id='a'*32,io_stat='8:0 rbytes=12 wbytes=34'))
         if operation=='cleanup':
+            self.cleaned.add(job_id)
             return True
         if operation=='cancel':
+            if kw['expected_invocation_id'] is None and job_id in self.started:
+                raise OSError('attempted start not absent')
+            self.cancelled.add(job_id)
             self.live=False
             return None
         raise AssertionError(operation)
@@ -332,3 +354,36 @@ def test_lifecycle_pending_exact_retry_not_start(fixture,monkeypatch):
     f.server.pending=True
     f.call(f.opened)
     assert f.server.calls.count('call')==2 and not f.server.job_calls
+
+@pytest.mark.parametrize('cut',['before','after'])
+def test_cancel_reconciles_preparation_without_start(fixture,monkeypatch,cut):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);workspace=f.workspace();f.call(workspace)
+    key=digest(workspace);token=f.control.issue_shared_build_request_id(root_id=f.root,workspace_request=key)
+    f.server.prepare_loss=cut
+    from zog.box_control.build_jobs import BuildJobs
+    with pytest.raises(RecoveryRequired):
+        f.control.submit_shared_build_job(request_id=token,root_id=f.root,workspace_request=key,**command(f,workspace))
+    jid=BuildJobs.job_id(token)
+    row=f.control.cancel_shared_build_job(jid)
+    assert row['outcome']=='cancelled' and row['cancel_not_started_proven']
+    assert row['process_cleanup_complete'] and not row['resources_released']
+    assert not f.server.started
+    f.control.release_shared_build_job(jid)
+    f.call(dict(operation='workspace-release',root_id=f.root,package='libpng',workspace_request=key))
+    f.call(dict(operation='release',root_id=f.root,reason='abandoned'))
+    assert f.control.refresh_shared_build_job(jid)['shared_terminal']=={'success':False,'reason':'not-started'}
+
+
+def test_abandon_interrupted_open_never_recopies(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.server.foreign=True
+    with pytest.raises(RuntimeOperationError):f.call(f.opened)
+    original=(f.project.state_dir/'build-shared'/(digest(f.opened)+'.json')).read_bytes()
+    f.server.foreign=False
+    f.call(dict(operation='release',root_id=f.root,reason='abandoned'))
+    with pytest.raises(RecoveryRequired,match='no import replay'):f.call(f.opened)
+    assert (f.project.state_dir/'build-shared'/(digest(f.opened)+'.json')).read_bytes()==original
+    assert f.control.shared_reclamation_status(f.root)['cleanup_verified']

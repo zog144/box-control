@@ -1,0 +1,127 @@
+"""Exact #65 production daemon recovery boundaries; disposable hosted PID1 only."""
+import hashlib
+import os
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from zog.box_control import shared_builds
+from zog.box_control.api import BoxControl
+from zog.box_control.errors import RecoveryRequired
+from zog.box_control.project import Project
+from zog.box_control.runtime.root_control import RootControlSystemdTransport
+from zog.box_control.build_jobs import BuildJobs
+from zog.box_control.shared_protocol import digest
+from zog.root_control import shared_execution as e, shared_compilation as s
+from zog.root_control.build import BuildBackend
+from zog.root_control.daemon import RootControlDaemon
+from zog.root_control.systemd import BusctlSystemdBackend
+from test_shared_compilation import Fixture, rows, save
+
+pytestmark=pytest.mark.skipif(os.environ.get('ZOG_SHARED_PID1')!='1' or os.geteuid()!=0,
+                             reason='explicit actual hosted PID1 lane')
+
+
+class CutTransport(RootControlSystemdTransport):
+    def __init__(self,path,cut):
+        super().__init__(path)
+        self.cut=cut
+        self.calls=[]
+    def shared_build_call(self,operation,**kw):
+        self.calls.append(operation)
+        if self.cut==operation+'-before':
+            self.cut=None
+            raise OSError('request not sent')
+        result=super().shared_build_call(operation,**kw)
+        if self.cut==operation+'-after':
+            self.cut=None
+            raise OSError('response lost')
+        return result
+
+
+@pytest.mark.parametrize('cut',['prepare-before','prepare-after','start-before','opening'])
+def test_actual_recovery_pair(cut,monkeypatch):
+    monkeypatch.setattr(shared_builds,'CLIENT_COMPLETE',True)
+    with tempfile.TemporaryDirectory(dir='/var/lib',prefix='zog-shared-recovery-') as temp:
+        f=Fixture(Path(temp),'development')
+        c=f.project/'fixture.c';c.write_text('int main(void){return 0;}')
+        subprocess.run(['gcc','-static','-O2',str(c),'-o',str(f.source/'usr/bin/fixture')],check=True)
+        f.original=rows(f.source,True);f.manifest['outputs']=f.original
+        save(f.source.parent/'manifest.json',f.manifest)
+        f.open['compiler_manifest_identity']=s.digest(f.manifest)
+        approvals=f.store.parent/'approvals';approvals.mkdir(mode=0o700)
+        grant=dict(schema='zog-shared-execution-selection-v1',project=str(f.project),peer=[0,0],
+            selection=f.open,project_backing=e.backing_identity(f.project,(0,0)),
+            state_backing=e.backing_identity(f.project/'state',(0,0)),
+            generation_inode=s.inode(f.source.stat()))
+        p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+'-'+f.rid+'.json')
+        save(p,grant);p.chmod(0o600)
+        socketpath=f.store.parent/'control.sock'
+        pid=os.fork()
+        if pid==0:
+            try:
+                e.CAPABILITY_COMPLETE=True
+                if cut=='opening':
+                    def fail_snapshot(*args,**kwargs):
+                        raise OSError('interrupted compiler import after opening record')
+                    s.snapshot=fail_snapshot
+                systemd=BusctlSystemdBackend()
+                ordinary=BuildBackend(systemd,directory=f.store.parent/'ordinary')
+                shared=e.SharedExecution(systemd,f.store,approvals,ordinary)
+                RootControlDaemon(socketpath,systemd_backend=systemd,shared_execution=shared).serve()
+            except BaseException:
+                import traceback;traceback.print_exc()
+                os._exit(71)
+        try:
+            deadline=time.monotonic()+10
+            while not socketpath.exists():
+                assert time.monotonic()<deadline
+                time.sleep(.05)
+            transport=CutTransport(socketpath,cut)
+            control=BoxControl(Project(f.project),systemd_transport=transport)
+            def call(req):return control.shared_call(req,digest(req))
+            if cut=='opening':
+                with pytest.raises(RecoveryRequired):call(f.open)
+                assert control.shared_root_status(f.rid)['state']=='opening'
+                original=(control.project.state_dir/'build-shared'/(digest(f.open)+'.json')).read_bytes()
+                release=dict(operation='release',root_id=f.rid,reason='abandoned')
+                assert call(release)['state']=='released'
+                assert control.shared_reclamation_status(f.rid)['cleanup_verified']
+                assert control.shared_root_status(f.rid)['import_io'] is None
+                with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
+                assert (control.project.state_dir/'build-shared'/(digest(f.open)+'.json')).read_bytes()==original
+                return
+            call(f.open)
+            f.call=call
+            package,workspace,_=f.workspace('alpha')
+            key=digest(workspace);wid=key[:32]
+            request_id=control.issue_shared_build_request_id(root_id=f.rid,workspace_request=key)
+            jid=BuildJobs.job_id(request_id)
+            command=dict(build_root_id=f.rid,source_workspace_id=wid+'-source',output_workspace_id=wid+'-output',
+                command=['/usr/bin/fixture'],environment={'PATH':'/usr/bin'},working_directory='/image-build/source',
+                startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
+                resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':128*1024*1024},
+                read_only_root=True,network_access=False)
+            with pytest.raises(RecoveryRequired):
+                control.submit_shared_build_job(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
+            fresh=BoxControl(Project(f.project),systemd_transport=transport)
+            row=fresh.cancel_shared_build_job(jid)
+            assert row['outcome']=='cancelled' and row['cancel_not_started_proven']
+            assert row['process_cleanup_complete'] and not row['resources_released']
+            assert row['shared_terminal']=={'success':False,'reason':'not-started'}
+            assert 'cgroup_io' not in row
+            fresh.release_shared_build_job(jid)
+            call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
+            call(dict(operation='release',root_id=f.rid,reason='abandoned'))
+            assert fresh.refresh_shared_build_job(jid)['shared_terminal']==row['shared_terminal']
+            result=fresh.shared_reclamation_status(f.rid)
+            assert result['cleanup_verified'] and result['footprint_absent']
+            assert result['jobs'][0]['terminal']==row['shared_terminal']
+            assert transport.calls.count('start')==(1 if cut=='start-before' else 0)
+            assert not f.root.exists()
+        finally:
+            os.kill(pid,signal.SIGTERM);os.waitpid(pid,0)

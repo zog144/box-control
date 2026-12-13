@@ -4,6 +4,7 @@ on:
     paths:
       - 'box-control/src/zog/box_control/shared_*.py'
       - 'box-control/tests/test_shared_storage_pair.py'
+      - 'box-control/tests/test_shared_recovery_pair.py'
       - 'box-control/tests/test_shared_builds.py'
       - '.github/workflows/shared-compilation.yml'
 permissions:
@@ -29,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 3f5e5ed48960ce72b729886dd8dbab906b1f3450
+          ref: 770f28254518cd2af07d9fcff1c60e7024005bfb
           path: companions/root-control
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -37,7 +38,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: |
           python -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
-          test "$(git -C companions/root-control rev-parse HEAD)" = 3f5e5ed48960ce72b729886dd8dbab906b1f3450
+          test "$(git -C companions/root-control rev-parse HEAD)" = 770f28254518cd2af07d9fcff1c60e7024005bfb
           cp -a box-control/src/zog/box_control/. companions/zog/src/zog/box_control/
           cp -a companions/root-control/src/zog/root_control/. companions/zog/src/zog/root_control/
       - name: Source-only provisional lifecycle and ordinary selected Project regressions
@@ -45,6 +46,17 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src
         run: |
           python -m pytest -q -ra box-control/tests/test_shared_builds.py box-control/tests/test_selected_project_state.py
+      - name: Actual production daemon and systemd finite jobs at exact companion
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src
+        run: |
+          test "$(ps -p 1 -o comm=)" = systemd
+          sudo --preserve-env=PYTHONPATH env ZOG_SHARED_PID1=1 "$(which python)" -B -m pytest -q -s companions/root-control/tests/test_shared_execution_pid1.py
+      - name: Actual recovery boundaries via production daemon
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
+        run: |
+          sudo --preserve-env=PYTHONPATH env ZOG_SHARED_PID1=1 "$(which python)" -B -m pytest -q -ra box-control/tests/test_shared_recovery_pair.py
       - name: Actual protected store and Unix socket, simulated finite-job mechanism
         env:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
