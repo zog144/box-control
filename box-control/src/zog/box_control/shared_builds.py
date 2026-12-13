@@ -13,7 +13,7 @@ from .shared_protocol import (CAPABILITIES, CONTRACT, TERMINAL, canonical_reques
                               digest, inventory, receipt, wire_request, root_status, cleanup_proven)
 
 # Explicit source gate, not a caller flag or a transport fallback.
-CLIENT_COMPLETE = False
+CLIENT_COMPLETE = True
 
 
 class SharedBuilds:
