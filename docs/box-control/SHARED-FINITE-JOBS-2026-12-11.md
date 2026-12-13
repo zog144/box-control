@@ -46,3 +46,42 @@ socket, test-only dispatcher, and simulated finite-job mechanism/authority.
 Eight package integrations, one compiler import, exact pending integration
 retry, zero development hash bytes. Not production daemon or native PID1
 proof. Separate exact producer integration and native acceptance required.
+
+## Recovery successor, exact #65 770f2825
+
+Keep the final wire and protected storage unchanged. The local client now
+supports cancel_shared_build_request with the original token and canonical
+command for a producer checkpoint preceding a local job. It writes
+cancellation intent, reconciles prepare if no start could have been sent,
+requires cancel(None) (privileged non-attempted start and unit/slice absence),
+cleanup and historical not-started evidence. No submission from cleanup.
+Uncertain starts never dispatch again; observe, bind the actual invocation
+before cancellation, or hold unknown if the daemon cannot prove non-attempt.
+A bounded retry covers only the exact transient child PID/cgroup observation
+error; all other failures retain original state.
+
+Historical observe after cleanup verifies terminal job/boot/invocation and
+retains the final slice and earlier raw I/O evidence (None is unavailable,
+not zero). Individual release requires this evidence; retained receipts
+and fresh cross-store cleanup_verified + footprint_absent prove reclamation
+without deleting records.
+
+An unresolved first open may be followed only by abandoned release. Never
+replay that open after abandonment intent. If a retained protected opening
+exists, ordinary release disposes it without completing import. For a
+genuinely unaccepted opening use shared_abandon_unaccepted_open(exact_open,
+request_id), which writes both intent records then stores an independent
+root-status absence proof (state absent, both cleanup booleans, no jobs,
+prefix, import or integrations). It does NOT fabricate a privileged
+release receipt. Producer must retain a separately typed absence
+disposition; if absence is refused because opening exists, use exact
+abandoned release; other ambiguity holds. Reclamation rechecks status.
+
+Activation remains a separate reviewed change: CLIENT_COMPLETE false and
+root-control CAPABILITY_COMPLETE false, no production daemon configuration.
+Only exact independently reviewed Box/root/producer tuple plus build-record
+and installed import/grant/STATE/peer selection may enable the two gates;
+producer property already checks both via exact capabilities. Require
+actual producer checkpoint abandonment and reclamation tests, complete
+combined graph/publication review, native systemd252 and journal/exit-hook
+acceptance before live use. No environment override or capability fallback.

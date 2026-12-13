@@ -96,6 +96,8 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 assert control.shared_root_status(f.rid)['state']=='opening'
                 original=(control.project.state_dir/'build-shared'/(digest(f.open)+'.json')).read_bytes()
                 release=dict(operation='release',root_id=f.rid,reason='abandoned')
+                with pytest.raises(RecoveryRequired,match='absence not established'):
+                    control.shared_abandon_unaccepted_open(f.open,digest(f.open))
                 assert call(release)['state']=='released'
                 assert control.shared_reclamation_status(f.rid)['cleanup_verified']
                 assert control.shared_root_status(f.rid)['import_io'] is None

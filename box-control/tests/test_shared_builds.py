@@ -428,3 +428,23 @@ def test_absent_open_abandonment_retains_explicit_proof(fixture,monkeypatch):
     with pytest.raises(RecoveryRequired,match='no import replay'):
         f.call(f.opened)
     f.control.issue_build_request_id()
+
+def test_unaccepted_disposition_refuses_opening_then_release_reconciles(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.server.root_state='opening'
+    with pytest.raises(RecoveryRequired,match='absence not established'):
+        f.control.shared_abandon_unaccepted_open(f.opened,digest(f.opened))
+    with pytest.raises(RecoveryRequired,match='no import replay'):
+        f.call(f.opened)
+    f.server.uncertain=True
+    # Simulate terminal transition at the privileged release itself.
+    original=f.server.shared_compilation
+    def remote(op,**kw):
+        result=original(op,**kw)
+        if op=='call' and kw['request']['operation']=='release':
+            f.server.root_state='released'
+        return result
+    monkeypatch.setattr(f.server,'shared_compilation',remote)
+    assert f.call(dict(operation='release',root_id=f.root,reason='abandoned'))['state']=='released'
+    assert f.control.shared_reclamation_status(f.root)['cleanup_verified']

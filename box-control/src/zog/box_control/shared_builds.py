@@ -218,6 +218,7 @@ class SharedBuilds:
                 if 'absence_proof' in previous:
                     raise RecoveryRequired('opening abandoned without accepted import; read absence proof')
                 if previous['receipt'] is not None:
+                    self._verify_terminal(request)
                     return previous['receipt']
                 # Serialized status pending is the server's exact lifecycle
                 # roll-forward permission. Never applies to finite job starts.
@@ -229,7 +230,20 @@ class SharedBuilds:
                     replace_json(path, previous)
                     return observed
                 if observed['state'] not in ('absent','pending'):
-                    raise RecoveryRequired('shared operation still unresolved')
+                    # The exact server deliberately reports unresolved for
+                    # an interrupted opening. An abandoned release can still
+                    # proceed against its retained opening record, not retry
+                    # the import. Never extend this exception to jobs or a
+                    # different lifecycle operation.
+                    if not (request['operation']=='release' and request['reason']=='abandoned'
+                            and len(rows)==2 and rows[0]['request']['operation']=='open'
+                            and rows[0]['receipt'] is None
+                            and rows[-1]['request_id']==request_id):
+                        raise RecoveryRequired('shared operation still unresolved')
+                    state=self.root_status(request['root_id'])
+                    if (state['state']!='opening' or state['pending'] is not None
+                            or state['jobs'] or state['prefix'] or state['integrations']):
+                        raise RecoveryRequired('interrupted opening abandonment unresolved')
             else:
                 for other in groups.values():
                     if other is not rows and not self._closed(other):
@@ -294,6 +308,8 @@ class SharedBuilds:
         SharedJobs(self.control).require_quiet(root_id)
         if not cleanup_proven(result):
             raise RecoveryRequired('protected shared cleanup remains unresolved')
+        if rows and 'absence_proof' in rows[-1] and not self._unaccepted(result):
+            raise RecoveryRequired('unaccepted opening absence no longer established')
         return result
 
     def abandon_unaccepted_open(self, raw, request_id):
