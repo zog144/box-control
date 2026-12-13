@@ -76,6 +76,14 @@ class SharedBuilds:
             if op != 'open':
                 raise RecoveryRequired('no locally bound shared root')
             return
+        # An interrupted first import may be abandoned without finishing
+        # the copy. Keep its original unresolved intent forever; only the
+        # exact abandoned release may follow it, and the server must prove
+        # cleanup before its receipt closes admission.
+        if (len(rows)==1 and rows[0]['request']['operation']=='open'
+                and rows[0]['receipt'] is None and op=='release'
+                and request['reason']=='abandoned'):
+            return
         if any(row['receipt'] is None for row in rows):
             raise RecoveryRequired('earlier shared operation remains unresolved')
         opened = rows[0]['request']
@@ -186,6 +194,9 @@ class SharedBuilds:
                 if previous['request'] != request:
                     raise RecoveryRequired('retained shared intent differs')
                 synchronize_directory(self.directory)
+                if (request['operation']=='open' and previous['receipt'] is None
+                        and len(rows)>1):
+                    raise RecoveryRequired('interrupted shared opening is being abandoned; no import replay')
                 if previous['receipt'] is not None:
                     return previous['receipt']
                 # Serialized status pending is the server's exact lifecycle

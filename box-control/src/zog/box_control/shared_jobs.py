@@ -8,7 +8,7 @@ from .build_jobs import BuildJobs
 from .durability import synchronize_directory
 from .errors import RecoveryRequired, RuntimeOperationError
 from .locking import ProjectLock
-from .shared_protocol import CONTRACT, canonical_job, job_binding
+from .shared_protocol import CONTRACT, canonical_job, job_binding, hex_id
 from .shared_builds import SharedBuilds
 
 
@@ -94,11 +94,20 @@ class SharedJobs(BuildJobs):
             raise RecoveryRequired('shared job root differs')
         if 'request' in kwargs and kwargs['request']!=row['request']:
             raise RecoveryRequired('shared command intent differs')
+        if operation=='cancel' and getattr(self,'_cancel_already_reconciled',False):
+            return None
         try:
             result=self.transport.shared_build_call(operation,project_root=self.project.path,
                 **row['shared_binding'],job_id=row['job_id'],request_id=row['request_id'],**kwargs)
         except Exception as exc:
             raise RecoveryRequired('shared job mechanism unresolved; preserve original intent') from exc
+        if operation=='prepare':
+            if (type(result) is not dict or result.get('request')!=row['request']
+                    or result.get('shared_binding')!=row['shared_binding']
+                    or result.get('request_id')!=row['request_id']):
+                raise RecoveryRequired('foreign shared preparation evidence')
+        if operation=='cancel' and result is not None:
+            raise RecoveryRequired('invalid shared cancellation acknowledgement')
         if operation=='cleanup' and type(result) is not bool:
             raise RecoveryRequired('invalid shared cleanup evidence')
         if operation=='observe' and type(result) is not dict:
@@ -133,27 +142,174 @@ class SharedJobs(BuildJobs):
 
     def operate(self, operation, job_id):
         raw=self.load('job:'+job_id)
+        # The daemon retains cleaned observation even after integration/root
+        # release. Read it under the lock without requiring a live workspace.
+        if raw['process_cleanup_complete']:
+            self.shared._capabilities()
+            with ProjectLock(self.project.lock_file,timeout_seconds=self.control.mutation_lock_timeout_seconds):
+                raw=self.load('job:'+job_id)
+                if not raw['process_cleanup_complete']:
+                    raise RecoveryRequired('shared job cleanup evidence changed')
+                self._history(raw)
+                if operation=='release_job':
+                    raw['resources_released']=True
+                    self.save(raw)
+                return raw
         with self.session(raw['shared_binding']['root_id'],raw['shared_binding']['workspace_request']):
             raw=self.load('job:'+job_id)
             synchronize_directory(self.directory)
-            if operation=='cancel' and raw['state']=='prepared':
-                # Preparation may have reached the server, but no start was
-                # sent. Never run refresh's prepared->start transition on cancel.
-                raw.update(cancel_requested=True,state='cancelling')
-                self.save(raw)
+            if operation=='cancel':
+                return self.cancel(job_id)
             return getattr(self,operation)(job_id)
+
+    def _prepared(self, raw):
+        info=self.call('prepare',job_id=raw['job_id'],request=raw['request'])
+        if (type(info) is not dict or any(info.get(k)!=v for k,v in (
+                ('request',raw['request']),('request_id',raw['request_id']),
+                ('shared_binding',raw['shared_binding']))) or
+                not all(isinstance(info.get(k),str) and info[k] for k in
+                        ('unit_name','slice_name','resolved_executable'))):
+            raise RecoveryRequired('foreign shared preparation evidence')
+        raw.update(unit_name=info['unit_name'],slice_name=info['slice_name'],
+                   resolved_executable=info['resolved_executable'])
+        self.save(raw)
+
+    def _cancel_unstarted(self, raw):
+        # Reconcile preparation only if the durable local state establishes
+        # that no start could have been sent. Prepare never executes a command.
+        if raw.get('cancel_before_start') and not raw.get('cancel_not_started_proven'):
+            self._prepared(raw)
+        if not raw.get('cancel_not_started_proven'):
+            self.call('cancel',job_id=raw['job_id'],expected_invocation_id=None)
+            # Exact #65 cancel(None) acknowledges only non-attempted start
+            # and authoritative absence of this unit/slice. Persist before cleanup.
+            raw['cancel_not_started_proven']=True
+            self.save(raw)
+        if not self.call('cleanup',job_id=raw['job_id']):
+            return raw
+        observed=self.call('observe',job_id=raw['job_id'])
+        if (observed.get('exists') is not False or
+                observed.get('terminal')!={'success':False,'reason':'not-started'}):
+            raise RecoveryRequired('unstarted shared cleanup evidence differs')
+        raw.update(state='completed',outcome='cancelled',process_cleanup_complete=True,
+                   completed_at=self.clock().clock()['clock'])
+        self.retain_observation(raw,observed)
+        self.save(raw)
+        return raw
+
+    def cancel(self, job_id):
+        raw=self.load('job:'+job_id)
+        if raw['process_cleanup_complete']:
+            self._history(raw)
+            return raw
+        if not raw['cancel_requested']:
+            raw.update(cancel_requested=True,cancel_before_start=raw['state']=='prepared',
+                       state='cancelling')
+            self.save(raw)
+        return self._cancel_recovery(raw)
+
+    def _cancel_recovery(self, raw):
+        if raw.get('cancel_before_start') or raw.get('cancel_not_started_proven'):
+            return self._cancel_unstarted(raw)
+        observed=self.call('observe',job_id=raw['job_id'])
+        # A lost cleanup reply may already have produced historical evidence.
+        if observed.get('exists') is False and observed.get('terminal') is not None:
+            if raw['outcome'] is None or not self.call('cleanup',job_id=raw['job_id']):
+                raise RecoveryRequired('historical shared cancellation requires retained outcome')
+            self._validate_history(raw,observed)
+            raw.update(process_cleanup_complete=True,state='completed',
+                       completed_at=self.clock().clock()['clock'])
+            self.retain_observation(raw,observed)
+            self.save(raw)
+            return raw
+        inv=observed.get('invocation_id')
+        if not observed.get('exists') and observed.get('terminal_evidence') is None:
+            # No invocation is NOT proof of no start. Only the server's
+            # explicit non-attempted cancellation acknowledgement is sufficient.
+            try:
+                return self._cancel_unstarted(raw)
+            except RecoveryRequired:
+                raw.update(state='unknown',outcome='unknown',
+                           error='attempted shared build outcome unknown')
+                self.save(raw)
+                raise
+        if (not hex_id(inv,32) or inv=='0'*32 or
+                raw['boot_id']!=self.control.boot_id_provider() or
+                (raw['invocation_id'] and raw['invocation_id']!=inv) or
+                (observed.get('exists') and (observed.get('transient') is not True
+                  or observed.get('drop_in_paths') or observed.get('fragment_path','') not in
+                  ('','/run/systemd/transient/'+raw['unit_name'])))):
+            raise RecoveryRequired('shared cancellation invocation differs')
+        raw.update(invocation_id=inv,journal_reference=f"_BOOT_ID={raw['boot_id']} _SYSTEMD_INVOCATION_ID={inv}")
+        self.retain_observation(raw,observed)
+        self.save(raw)
+        # Terminal evidence needs cleanup, not a stop of an absent service.
+        if not (observed.get('shared_terminal') or observed.get('terminal_evidence')):
+            self.call('cancel',job_id=raw['job_id'],expected_invocation_id=inv)
+        # Inherited refresh will observe and classify cancellation. Suppress
+        # its redundant cancel call only inside this already reconciled path.
+        self._cancel_already_reconciled=True
+        try:
+            result=super().refresh(raw['job_id'])
+        finally:
+            self._cancel_already_reconciled=False
+        if result['process_cleanup_complete']:
+            self._history(result)
+        return result
+
+    def refresh(self, job_id):
+        raw=self.load('job:'+job_id)
+        if raw['process_cleanup_complete']:
+            self._history(raw)
+            return raw
+        if raw['cancel_requested']:
+            return self._cancel_recovery(raw)
+        result=super().refresh(job_id)
+        if result['process_cleanup_complete']:
+            self._history(result)
+        return result
+
+    def _validate_history(self, raw, observed):
+        terminal=observed.get('terminal')
+        if observed.get('exists') is not False or type(terminal) is not dict:
+            raise RecoveryRequired('historical shared terminal evidence absent')
+        if raw.get('cancel_not_started_proven'):
+            if terminal!={'success':False,'reason':'not-started'}:
+                raise RecoveryRequired('historical unstarted evidence differs')
+        elif (terminal.get('invocation_id')!=raw['invocation_id'] or not raw['invocation_id']
+                or terminal.get('boot_id')!=str(raw['boot_id']).replace('-','')
+                or type(terminal.get('success')) is not bool
+                or (raw['outcome']=='success' and terminal['success'] is not True)):
+            raise RecoveryRequired('historical shared invocation/outcome differs')
+        if 'shared_terminal' in raw and raw['shared_terminal']!=terminal:
+            raise RecoveryRequired('historical shared terminal evidence changed')
+
+    def _history(self, raw):
+        observed=self.call('observe',job_id=raw['job_id'])
+        self._validate_history(raw,observed)
+        self.retain_observation(raw,observed)
+        self.save(raw)
 
     def retain_observation(self, raw, observed):
         # Exact privileged per-job accounting must be saved before cleanup.
         # No synthetic zero for a missing counter.
+        for key,target in (('shared_io','shared_io'),('io','shared_io'),
+                           ('last_live_io','last_live_io'),('final_slice_io','final_slice_io'),
+                           ('shared_terminal','shared_terminal'),('terminal','shared_terminal')):
+            if key in observed and (observed[key] is not None or target not in raw):
+                if target=='shared_terminal' and target in raw and raw[target]!=observed[key]:
+                    raise RecoveryRequired('shared terminal evidence changed')
+                raw[target]=observed[key]
         evidence=observed.get('cgroup_io')
         if evidence is not None:
             if (type(evidence) is not dict or evidence.get('job_id')!=raw['job_id']
                     or evidence.get('boot_id')!=str(raw['boot_id']).replace('-','')
-                    or evidence.get('invocation_id')!=observed.get('invocation_id')
+                    or evidence.get('invocation_id')!=(observed.get('invocation_id') or raw.get('invocation_id'))
                     or not isinstance(evidence.get('io_stat'),str)
                     or len(evidence['io_stat'])>65536):
                 raise RecoveryRequired('foreign shared cgroup I/O evidence')
             raw['cgroup_io']=evidence
+        # Historical final slice is a distinct sample; don't substitute
+        # zeros or rewrite earlier raw cgroup evidence if unavailable.
         if observed.get('cgroup_empty') is True and observed.get('active_state') in ('inactive','failed'):
             self.save(raw)
