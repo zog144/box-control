@@ -528,7 +528,7 @@ class BoxControl:
         """Cancel a retained producer checkpoint without submitting a command."""
         from .shared_jobs import SharedJobs
         jobs=SharedJobs(self)
-        with jobs.session(root_id,workspace_request):
+        with jobs.session(root_id,workspace_request,recovery=True):
             return jobs.cancel_request(request_id,request,root_id,workspace_request)
 
     def inspect_shared_build_job(self, job_id):

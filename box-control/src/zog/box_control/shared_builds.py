@@ -157,9 +157,13 @@ class SharedBuilds:
         except Exception as exc:
             raise RecoveryRequired('shared controller operation unresolved') from exc
 
-    def _capabilities(self):
+    @staticmethod
+    def _local_gate():
         if not CLIENT_COMPLETE:
             raise RecoveryRequired('shared finite-job port not yet reviewed; no isolated fallback')
+
+    def _capabilities(self):
+        self._local_gate()
         if self._remote('capabilities') != CAPABILITIES:
             raise RecoveryRequired('exact shared privileged contract unavailable')
 
@@ -203,7 +207,12 @@ class SharedBuilds:
         self.project._validate_controller_state()
         with ProjectLock(self.project.lock_file, timeout_seconds=self.control.mutation_lock_timeout_seconds):
             self._check_fences()
-            self._capabilities()
+            # An independently selected recovery daemon deliberately does not
+            # advertise execution capability. Only release operations may
+            # use its exact authenticated recovery interface; new work must
+            # still prove the full capability.
+            if request['operation'] not in ('release','workspace-release'):
+                self._capabilities()
             groups = self._groups(self._records())
             rows = groups.get(request['root_id'], [])
             previous = next((row for row in rows if row['request_id'] == request_id), None)
@@ -282,7 +291,7 @@ class SharedBuilds:
                         state='unresolved',binding=self.binding)
         if previous['request'] != request:
             raise RecoveryRequired('retained shared intent differs')
-        self._capabilities()
+        self._local_gate()
         result = receipt(self._remote('status', request=request, request_id=request_id),
                          request, request_id, self.binding, status=True)
         if previous['receipt'] is not None and result != previous['receipt']:
@@ -295,7 +304,7 @@ class SharedBuilds:
             raise RuntimeOperationError('invalid shared root identity')
         self.project.require_state_allowed()
         self.project._validate_controller_state()
-        self._capabilities()
+        self._local_gate()
         return root_status(self._remote('root_status',root_id=root_id),root_id,self.binding)
 
     def reclamation_status(self, root_id):
@@ -331,7 +340,7 @@ class SharedBuilds:
         key=digest(release)
         with ProjectLock(self.project.lock_file,timeout_seconds=self.control.mutation_lock_timeout_seconds):
             self._check_fences()
-            self._capabilities()
+            self._local_gate()
             groups=self._groups(self._records())
             rows=groups.get(rid,[])
             if any(other is not rows and not self._closed(other) for other in groups.values()):
@@ -379,7 +388,7 @@ class SharedBuilds:
         key=digest(release)
         with ProjectLock(self.project.lock_file,timeout_seconds=self.control.mutation_lock_timeout_seconds):
             self._check_fences()
-            self._capabilities()
+            self._local_gate()
             groups=self._groups(self._records())
             rows=groups.get(rid,[])
             if any(other is not rows and not self._closed(other) for other in groups.values()):

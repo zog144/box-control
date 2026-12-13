@@ -475,3 +475,20 @@ def test_abandon_open_real_receipt_without_import(fixture,monkeypatch):
     assert digest(f.opened) not in f.server.results
     with pytest.raises(RecoveryRequired,match='no import replay'):
         f.call(f.opened)
+
+def test_recovery_only_server_refuses_new_work_allows_bound_retirement(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    key=digest(work)
+    token=f.control.issue_shared_build_request_id(root_id=f.root,workspace_request=key)
+    f.server.capabilities={}
+    with pytest.raises(RecoveryRequired,match='capability'):
+        f.control.submit_shared_build_job(request_id=token,root_id=f.root,workspace_request=key,**command(f,work))
+    row=f.control.cancel_shared_build_request(request_id=token,root_id=f.root,workspace_request=key,**command(f,work))
+    assert row['outcome']=='cancelled' and not f.server.started
+    f.control.release_shared_build_job(row['job_id'])
+    f.call(dict(operation='workspace-release',root_id=f.root,package='libpng',workspace_request=key))
+    f.call(dict(operation='release',root_id=f.root,reason='abandoned'))
+    assert f.control.shared_reclamation_status(f.root)['cleanup_verified']
+    assert f.control.refresh_shared_build_job(row['job_id'])['process_cleanup_complete']

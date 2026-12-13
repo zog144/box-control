@@ -71,11 +71,13 @@ class SharedJobs(BuildJobs):
         return binding
 
     @contextmanager
-    def session(self, root_id, workspace_request):
+    def session(self, root_id, workspace_request, *, recovery=False):
         self.project.require_state_allowed()
         self.project._validate_controller_state()
         # Refuse before state allocation while exact tuple is incomplete.
-        self.shared._capabilities()
+        self.shared._local_gate()
+        if not recovery:
+            self.shared._capabilities()
         with ProjectLock(self.project.lock_file,timeout_seconds=self.control.mutation_lock_timeout_seconds):
             self.shared._check_fences()
             self._workspace(root_id,workspace_request)
@@ -183,7 +185,7 @@ class SharedJobs(BuildJobs):
         # The daemon retains cleaned observation even after integration/root
         # release. Read it under the lock without requiring a live workspace.
         if raw['process_cleanup_complete']:
-            self.shared._capabilities()
+            self.shared._local_gate()
             with ProjectLock(self.project.lock_file,timeout_seconds=self.control.mutation_lock_timeout_seconds):
                 raw=self.load('job:'+job_id)
                 if not raw['process_cleanup_complete']:
@@ -193,7 +195,9 @@ class SharedJobs(BuildJobs):
                     raw['resources_released']=True
                     self.save(raw)
                 return raw
-        with self.session(raw['shared_binding']['root_id'],raw['shared_binding']['workspace_request']):
+        # Refresh may start a prepared command; it checks the full gate
+        # again from the exact retained row under the Project lock.
+        with self.session(raw['shared_binding']['root_id'],raw['shared_binding']['workspace_request'],recovery=True):
             raw=self.load('job:'+job_id)
             synchronize_directory(self.directory)
             if operation=='cancel':
@@ -322,6 +326,8 @@ class SharedJobs(BuildJobs):
             return raw
         if raw['cancel_requested']:
             return self._cancel_recovery(raw)
+        if raw['state']=='prepared':
+            self.shared._capabilities()
         result=super().refresh(job_id)
         if result['process_cleanup_complete']:
             self._history(result)

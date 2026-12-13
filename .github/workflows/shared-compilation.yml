@@ -58,12 +58,14 @@ jobs:
         run: |
           python -m pytest -q -ra box-control/tests/test_shared_builds.py box-control/tests/test_selected_project_state.py
       - name: Actual production daemon and systemd finite jobs at exact companion
+        id: pid1
         env:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src
         run: |
           test "$(ps -p 1 -o comm=)" = systemd
           sudo --preserve-env=PYTHONPATH env ZOG_SHARED_PID1=1 "$(which python)" -B -m pytest -q -s companions/root-control/tests/test_shared_execution_pid1.py
       - name: Actual recovery boundaries via production daemon
+        if: always() && (steps.pid1.outcome == 'success' || steps.pid1.outcome == 'failure')
         env:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
         run: |

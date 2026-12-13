@@ -107,3 +107,17 @@ peers in enabled mode. Local client gate stays false until independent
 tuple acceptance; recovery mode must not advertise new work. Deployment
 must attest nonroot peer, installed imports, grants, STATE and writer
 fence and preserve historical records. No deployment or mode changes here.
+
+### Recovery-mode client gate
+
+After independently enabling the static client gate, new root/workspace
+admission, integration and command preparation/start still require the
+full remote capability. Already-bound observation, cancellation, release
+and reclamation use the exact authenticated recovery RPCs even when the
+new daemon's recovery mode refuses capability advertisement. No generic
+error fallback or new command starts. Producer must likewise distinguish
+an explicitly selected recovery-only port from the full execution
+capability in abandonment (do not relax new-build require_port). Hosted
+recovery-mode test restarts the actual daemon without execution capability
+and verifies checkpoint-only retirement, no prepare/start and final
+cleanup status. This does not enable production CLIENT_COMPLETE.

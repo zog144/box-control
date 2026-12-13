@@ -43,12 +43,12 @@ class CutTransport(RootControlSystemdTransport):
         return result
 
 
-@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','absent-opening','start-after','producer','producer-cancel','unpublished-release'])
+@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','absent-opening','start-after','producer','producer-cancel','unpublished-release','recovery-mode'])
 def test_actual_recovery_pair(cut,monkeypatch):
     monkeypatch.setattr(shared_builds,'CLIENT_COMPLETE',True)
     with tempfile.TemporaryDirectory(dir='/var/lib',prefix='zog-shared-recovery-') as temp:
         newer=os.environ.get('ZOG_SHARED_NEW_SERVER')=='1'
-        if cut=='unpublished-release' and not newer:
+        if cut in ('unpublished-release','recovery-mode') and not newer:
             pytest.skip('new server supports actual unpublished release receipt')
         f=Fixture(Path(temp),'development')
         c=f.project/'fixture.c';c.write_text('#include <unistd.h>\nint main(void){sleep(3);return 0;}')
@@ -64,21 +64,30 @@ def test_actual_recovery_pair(cut,monkeypatch):
         p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+'-'+f.rid+'.json')
         save(p,grant);p.chmod(0o600)
         socketpath=f.store.parent/'control.sock'
-        pid=os.fork()
-        if pid==0:
-            try:
-                e.CAPABILITY_COMPLETE=True
-                if cut=='opening':
-                    def fail_snapshot(*args,**kwargs):
-                        raise OSError('interrupted compiler import after opening record')
-                    s.snapshot=fail_snapshot
-                systemd=BusctlSystemdBackend()
-                ordinary=BuildBackend(systemd,directory=f.store.parent/'ordinary')
-                shared=e.SharedExecution(systemd,f.store,approvals,ordinary)
-                RootControlDaemon(socketpath,systemd_backend=systemd,shared_execution=shared).serve()
-            except BaseException:
-                import traceback;traceback.print_exc()
-                os._exit(71)
+        def daemon(recovery=False):
+            socketpath.unlink(missing_ok=True)
+            child=os.fork()
+            if child==0:
+                try:
+                    e.CAPABILITY_COMPLETE=True
+                    if cut=='opening':
+                        def fail_snapshot(*args,**kwargs):
+                            raise OSError('interrupted compiler import after opening record')
+                        s.snapshot=fail_snapshot
+                    systemd=BusctlSystemdBackend()
+                    ordinary=BuildBackend(systemd,directory=f.store.parent/'ordinary')
+                    options={'mode':'recovery'} if recovery else {}
+                    shared=e.SharedExecution(systemd,f.store,approvals,ordinary,**options)
+                    RootControlDaemon(socketpath,systemd_backend=systemd,shared_execution=shared).serve()
+                except BaseException:
+                    import traceback;traceback.print_exc()
+                    os._exit(71)
+            deadline=time.monotonic()+10
+            while not socketpath.exists():
+                assert time.monotonic()<deadline
+                time.sleep(.05)
+            return child
+        pid=daemon()
         try:
             deadline=time.monotonic()+10
             while not socketpath.exists():
@@ -175,7 +184,15 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 assert transport.calls.count('start')==1
                 return
             fresh=BoxControl(Project(f.project),systemd_transport=transport)
-            if cut=='checkpoint-only':
+            if cut=='recovery-mode':
+                os.kill(pid,signal.SIGTERM);os.waitpid(pid,0)
+                pid=daemon(recovery=True)
+                with pytest.raises(RecoveryRequired):
+                    fresh.submit_shared_build_job(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
+                row=fresh.cancel_shared_build_request(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
+                assert row['preparation_absent'] is True
+                assert 'prepare' not in transport.calls
+            elif cut=='checkpoint-only':
                 row=fresh.cancel_shared_build_request(request_id=request_id,root_id=f.rid,workspace_request=key,**command)
             else:
                 with pytest.raises(RecoveryRequired):
