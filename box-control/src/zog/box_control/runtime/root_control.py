@@ -142,6 +142,49 @@ class RootControlSystemdTransport:
         with self.operation_budget(10):
             return self._request('workspace_' + operation, project_root=str(project_root), **arguments)
 
+    def shared_compilation(self, operation, *, project_root, **arguments):
+        """Separate provisional wire envelope, never an inherited-v2 build RPC."""
+        from ..shared_protocol import CONTRACT, canonical_request, wire_size, wire_request, hex_id
+        if operation == 'capabilities':
+            if arguments:
+                raise RuntimeOperationError('unexpected capability fields')
+        elif operation in ('call', 'status'):
+            if set(arguments) != {'request', 'request_id'}:
+                raise RuntimeOperationError('unexpected shared operation fields')
+            canonical_request(project_root, arguments['request'], arguments['request_id'])
+            arguments['request'] = wire_request(project_root, arguments['request'], arguments['request_id'], operation)
+        elif operation == 'root_status':
+            if set(arguments) != {'root_id'} or not hex_id(arguments['root_id'],32):
+                raise RuntimeOperationError('invalid shared root status fields')
+        else:
+            raise RuntimeOperationError('unknown shared operation')
+        payload = dict(project_root=str(project_root), shared_contract=CONTRACT, **arguments)
+        wire_size(dict(operation='shared_compilation_' + operation, **payload))
+        if operation in ('status', 'capabilities', 'root_status'):
+            with self.operation_budget(10):
+                return self._request('shared_compilation_' + operation, **payload)
+        return self._request('shared_compilation_' + operation, **payload)
+
+    def shared_build_call(self, operation, *, project_root, root_id, workspace_id,
+                          workspace_request, job_id, request_id, **kwargs):
+        from ..shared_protocol import CONTRACT, job_binding, canonical_job, wire_size
+        from ..build_jobs import BuildJobs
+        binding=job_binding(root_id,workspace_request)
+        if workspace_id!=binding['workspace_id'] or BuildJobs.job_id(request_id)!=job_id:
+            raise RuntimeOperationError('foreign shared job identity')
+        fields={'prepare':{'request'},'start':{'request'},'observe':set(),
+                'cleanup':set(),'cancel':{'expected_invocation_id'}}
+        if operation not in fields or set(kwargs)!=fields[operation]:
+            raise RuntimeOperationError('unsupported shared job fields')
+        if operation in ('prepare','start'):
+            canonical_job(kwargs['request'],binding)
+        if operation=='cancel' and kwargs['expected_invocation_id'] is not None and not isinstance(kwargs['expected_invocation_id'],str):
+            raise RuntimeOperationError('invalid invocation identity')
+        payload=dict(project_root=str(project_root),shared_contract=CONTRACT,**binding,
+                     job_id=job_id,request_id=request_id,**kwargs)
+        wire_size(dict(operation='shared_build_'+operation,**payload))
+        return self._request('shared_build_'+operation,**payload)
+
     def build_registration_status(self, *, project_root, resource_id):
         with self.operation_budget(10):
             return self._request('build_registration_status', project_root=str(project_root), resource_id=resource_id)

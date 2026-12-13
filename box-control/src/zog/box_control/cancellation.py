@@ -52,6 +52,7 @@ def cancel_launch(control, application, request_id, *, workspace_id=None, parame
     project = control.project
     project.require_state_allowed()
     with ProjectLock(project.lock_file, timeout_seconds=control.mutation_lock_timeout_seconds):
+        control._guard_shared_admission()
         from .workspaces import Workspaces
         if workspace_id is not None or parameters is not None:
             selected = Workspaces(project).selected(workspace_id, parameters)

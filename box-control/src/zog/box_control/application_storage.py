@@ -140,6 +140,7 @@ class ApplicationStorage:
     def session(self, control, application, *, resume=False):
         self.project.require_state_allowed()
         with ProjectLock(self.project.lock_file, timeout_seconds=control.mutation_lock_timeout_seconds):
+            control._guard_shared_admission()
             if self.load(application) is None:
                 raise RuntimeOperationError('no preparation record')
             if self.marker.exists():
