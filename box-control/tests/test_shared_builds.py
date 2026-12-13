@@ -30,6 +30,8 @@ class Server:
         self.cancelled=set()
         self.prepare_loss=None
         self.observe_unavailable=0
+        self.observe_error='live build child PID/cgroup unavailable'
+        self.root_pending=None
         self.root_state='released'
         self.old_cancel=False
         self.foreign = False
@@ -40,7 +42,7 @@ class Server:
         if operation == 'capabilities':
             return self.capabilities
         if operation=='root_status':
-            return dict(root_id=kw['root_id'],state=self.root_state,binding=shared_builds.SharedBuilds(SimpleNamespace(project=Project(project_root),systemd_transport=self)).binding,pending=None,prefix=[],import_io=None,integrations=[],footprint_absent=True,jobs=[],cleanup_verified=True)
+            return dict(root_id=kw['root_id'],state=self.root_state,binding=shared_builds.SharedBuilds(SimpleNamespace(project=Project(project_root),systemd_transport=self)).binding,pending=self.root_pending,prefix=[],import_io=None,integrations=[],footprint_absent=True,jobs=[],cleanup_verified=True)
         request, key = kw['request'], kw['request_id']
         binding = shared_builds.SharedBuilds(SimpleNamespace(
             project=Project(project_root),systemd_transport=self)).binding
@@ -78,7 +80,7 @@ class Server:
         if operation=='observe':
             if self.observe_unavailable:
                 self.observe_unavailable-=1
-                raise RuntimeOperationError('live build child PID/cgroup unavailable')
+                raise RuntimeOperationError(self.observe_error)
             if job_id in self.cleaned:
                 terminal=(dict(success=False,reason='not-started') if job_id not in self.started else
                     dict(invocation_id='a'*32,boot_id='b'*32,success=job_id not in self.cancelled))
@@ -492,3 +494,80 @@ def test_recovery_only_server_refuses_new_work_allows_bound_retirement(fixture,m
     f.call(dict(operation='release',root_id=f.root,reason='abandoned'))
     assert f.control.shared_reclamation_status(f.root)['cleanup_verified']
     assert f.control.refresh_shared_build_job(row['job_id'])['process_cleanup_complete']
+
+@pytest.mark.parametrize('error',[
+    'live shared child mount readback disappeared',
+    'live build child PID/cgroup unavailable',
+])
+def test_observe_retry_same_bound_job_and_invocation(fixture,monkeypatch,error):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    f.server.live=True
+    row=submit(f,work)
+    assert row['invocation_id']=='a'*32
+    f.server.live=False
+    f.server.observe_error=error;f.server.observe_unavailable=2
+    calls=[]
+    real=f.server.shared_build_call
+    def capture(op,**kw):
+        calls.append((op,kw))
+        return real(op,**kw)
+    monkeypatch.setattr(f.server,'shared_build_call',capture)
+    result=f.control.refresh_shared_build_job(row['job_id'])
+    assert result['outcome']=='success' and result['invocation_id']==row['invocation_id']
+    observations=[kw for op,kw in calls if op=='observe']
+    assert len(observations)==4 and all(x==observations[0] for x in observations)
+    assert not any(op=='start' for op,_ in calls)
+
+@pytest.mark.parametrize('error,count',[
+    ('live shared child mount readback disappeared',6),
+    ('live shared mount identity differs',1),
+    ('shared job invocation replaced',1),
+    ('live shared child mount readback disappeared: other error',1),
+])
+def test_observe_retry_is_bounded_and_exact(fixture,monkeypatch,error,count):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    f.server.live=True
+    row=submit(f,work)
+    f.server.observe_error=error;f.server.observe_unavailable=20
+    before=len(f.server.job_calls)
+    with pytest.raises(RecoveryRequired,match='unresolved'):
+        f.control.refresh_shared_build_job(row['job_id'])
+    assert f.server.job_calls[before:]==[('observe',row['job_id'])]*count
+    assert f.control.inspect_shared_build_job(row['job_id'])==row
+
+def test_observe_retry_rejects_replaced_invocation(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    f.server.live=True
+    row=submit(f,work)
+    f.server.observe_error='live shared child mount readback disappeared'
+    f.server.observe_unavailable=1
+    real=f.server.shared_build_call
+    def replace(op,**kw):
+        result=real(op,**kw)
+        if op=='observe':result['invocation_id']='e'*32
+        return result
+    monkeypatch.setattr(f.server,'shared_build_call',replace)
+    with pytest.raises(RecoveryRequired,match='retry invocation differs'):
+        f.control.refresh_shared_build_job(row['job_id'])
+    assert f.control.inspect_shared_build_job(row['job_id'])==row
+
+def test_start_error_named_like_observation_is_not_replayed(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    f.call(f.opened);work=f.workspace();f.call(work)
+    real=f.server.shared_build_call
+    def fail(op,**kw):
+        if op=='start':
+            f.server.job_calls.append((op,kw['job_id']))
+            raise RuntimeOperationError('live shared child mount readback disappeared')
+        return real(op,**kw)
+    monkeypatch.setattr(f.server,'shared_build_call',fail)
+    with pytest.raises(RecoveryRequired):
+        submit(f,work)
+    assert [op for op,_ in f.server.job_calls].count('start')==1

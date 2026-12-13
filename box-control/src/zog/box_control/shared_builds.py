@@ -207,16 +207,17 @@ class SharedBuilds:
         self.project._validate_controller_state()
         with ProjectLock(self.project.lock_file, timeout_seconds=self.control.mutation_lock_timeout_seconds):
             self._check_fences()
-            # An independently selected recovery daemon deliberately does not
-            # advertise execution capability. Only release operations may
-            # use its exact authenticated recovery interface; new work must
-            # still prove the full capability.
-            if request['operation'] not in ('release','workspace-release'):
-                self._capabilities()
+            # A recovery daemon refuses capability advertisement. An exact
+            # retained integration may first reconcile authoritative status;
+            # new integration and absent-operation retries still require the
+            # full execution capability.
             groups = self._groups(self._records())
             rows = groups.get(request['root_id'], [])
             previous = next((row for row in rows if row['request_id'] == request_id), None)
             path = self.directory / (request_id + '.json')
+            recovering_integration = request['operation']=='integrate' and previous is not None
+            if request['operation'] not in ('release','workspace-release') and not recovering_integration:
+                self._capabilities()
             if previous is not None:
                 if previous['request'] != request:
                     raise RecoveryRequired('retained shared intent differs')
@@ -238,6 +239,16 @@ class SharedBuilds:
                     previous['receipt'] = observed
                     replace_json(path, previous)
                     return observed
+                if recovering_integration:
+                    if observed['state']=='pending':
+                        current=self.root_status(request['root_id'])
+                        if (current['state']!='ready' or current['pending']!=request_id):
+                            raise RecoveryRequired('shared pending integration identity differs')
+                        # The privileged dispatcher independently limits
+                        # recovery mode to the same durable applying plan.
+                        # No fallback to a new integration if it refuses.
+                    elif observed['state']=='absent':
+                        self._capabilities()
                 if observed['state'] not in ('absent','pending'):
                     # The exact server deliberately reports unresolved for
                     # an interrupted opening. An abandoned release can still

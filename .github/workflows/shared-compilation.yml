@@ -18,8 +18,7 @@ jobs:
       matrix:
         python: ['3.12','3.13']
         server:
-          - {ref: '770f28254518cd2af07d9fcff1c60e7024005bfb', newer: '0'}
-          - {ref: 'cf74b972a42d3977e84e70902493716c6331533b', newer: '1'}
+          - {ref: '6d75a571bb3cc87d4d7fb026ee7405966f122032', newer: '1'}
     steps:
       - uses: actions/checkout@v4
         with:

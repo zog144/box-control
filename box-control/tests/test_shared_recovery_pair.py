@@ -20,7 +20,7 @@ from zog.root_control import shared_execution as e, shared_compilation as s
 from zog.root_control.build import BuildBackend
 from zog.root_control.daemon import RootControlDaemon
 from zog.root_control.systemd import BusctlSystemdBackend
-from test_shared_compilation import Fixture, rows, save
+from test_shared_compilation import Fixture, rows, save, write
 
 pytestmark=pytest.mark.skipif(os.environ.get('ZOG_SHARED_PID1')!='1' or os.geteuid()!=0,
                              reason='explicit actual hosted PID1 lane')
@@ -43,12 +43,12 @@ class CutTransport(RootControlSystemdTransport):
         return result
 
 
-@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','absent-opening','start-after','producer','producer-cancel','unpublished-release','recovery-mode'])
+@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','absent-opening','start-after','producer','producer-cancel','unpublished-release','recovery-mode','applying-recovery','mount-readback'])
 def test_actual_recovery_pair(cut,monkeypatch):
     monkeypatch.setattr(shared_builds,'CLIENT_COMPLETE',True)
     with tempfile.TemporaryDirectory(dir='/var/lib',prefix='zog-shared-recovery-') as temp:
         newer=os.environ.get('ZOG_SHARED_NEW_SERVER')=='1'
-        if cut in ('unpublished-release','recovery-mode') and not newer:
+        if cut in ('unpublished-release','recovery-mode','applying-recovery','mount-readback') and not newer:
             pytest.skip('new server supports actual unpublished release receipt')
         f=Fixture(Path(temp),'development')
         c=f.project/'fixture.c';c.write_text('#include <unistd.h>\nint main(void){sleep(3);return 0;}')
@@ -64,7 +64,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
         p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+'-'+f.rid+'.json')
         save(p,grant);p.chmod(0o600)
         socketpath=f.store.parent/'control.sock'
-        def daemon(recovery=False):
+        def daemon(recovery=False, interrupt=False):
             socketpath.unlink(missing_ok=True)
             child=os.fork()
             if child==0:
@@ -74,6 +74,26 @@ def test_actual_recovery_pair(cut,monkeypatch):
                         def fail_snapshot(*args,**kwargs):
                             raise OSError('interrupted compiler import after opening record')
                         s.snapshot=fail_snapshot
+                    if interrupt:
+                        real_replace=os.replace
+                        def replace(src,dst,*args,**kwargs):
+                            result=real_replace(src,dst,*args,**kwargs)
+                            if Path(dst)==f.root/'usr/bin/alpha':os._exit(73)
+                            return result
+                        os.replace=replace
+                    if cut=='mount-readback':
+                        # Inject the actual /proc readback disappearance at
+                        # the protected server, not a client-side mock reply.
+                        real_stat=Path.stat
+                        lost=[False]
+                        def stat_path(path,*args,**kwargs):
+                            if (not lost[0] and path.parts[:2]==('/','proc')
+                                    and len(path.parts)==4 and path.name=='root'
+                                    and path.parts[2].isdigit()):
+                                lost[0]=True
+                                raise FileNotFoundError(str(path))
+                            return real_stat(path,*args,**kwargs)
+                        Path.stat=stat_path
                     systemd=BusctlSystemdBackend()
                     ordinary=BuildBackend(systemd,directory=f.store.parent/'ordinary')
                     options={'mode':'recovery'} if recovery else {}
@@ -87,7 +107,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 assert time.monotonic()<deadline
                 time.sleep(.05)
             return child
-        pid=daemon()
+        pid=daemon(interrupt=cut=='applying-recovery')
         try:
             deadline=time.monotonic()+10
             while not socketpath.exists():
@@ -135,7 +155,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
                 resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':128*1024*1024},
                 read_only_root=True,network_access=False)
-            if cut in ('producer','producer-cancel'):
+            if cut in ('producer','producer-cancel','applying-recovery','mount-readback'):
                 from zog.image_build.box_control_adapter import BoxControlExecutionAdapter
                 from zog.image_build.runner import BuildExecutionRequest
                 from zog.image_build.configuration import input_manifest
@@ -178,9 +198,39 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 assert row['final_slice_io']['available'] is True
                 assert not (f.source.parent/'controller-resources.json').exists()
                 adapter.release_shared_workspace_jobs(package)
-                call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
+                released=call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
+                if cut=='applying-recovery':
+                    write(package/'output/usr/bin/alpha','alpha')
+                    import json
+                    prep=json.loads((package/'prepared.json').read_text())
+                    output=dict(inputs=prep['inputs'],outputs=rows(package/'output',False))
+                    output['identity']=s.digest(output);save(package/'result.json',output)
+                    req=dict(operation='integrate',root_id=f.rid,package='alpha',index=0,prefix=[],
+                        output=str(package/'output'),result_identity=output['identity'],
+                        output_inventory=output['outputs'],
+                        replacement={'policy':s.REPLACEMENT,'packages':{'alpha':f.manifest['packages']['alpha']['identity']}},
+                        workspace_release=s.digest(released))
+                    with pytest.raises(RecoveryRequired):call(req)
+                    assert os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])==73
+                    pid=daemon(recovery=True)
+                    assert f.record()['pending']['phase']=='applying'
+                    with pytest.raises(RecoveryRequired):
+                        fresh=BoxControl(Project(f.project),systemd_transport=transport)
+                        fresh.issue_shared_build_request_id(root_id=f.rid,workspace_request=key)
+                    # Same request, exact durable pending key, no fresh
+                    # execution capability, no second compiler import.
+                    assert call(req)['state']=='integrated'
+                    assert f.record()['pending'] is None
+                    assert len(f.record()['prefix'])==1
+                    assert f.record()['io']['completed_full_imports']==1
+                    assert (f.root/'usr/bin/alpha').read_text()=='alpha'
+                    assert call(req)['state']=='integrated'
                 call(dict(operation='release',root_id=f.rid,reason='abandoned'))
-                assert adapter.shared_reclamation_status(f.rid)['cleanup_verified']
+                proof=adapter.shared_reclamation_status(f.rid)
+                assert proof['cleanup_verified'] and proof['footprint_absent']
+                assert (f.path/'record.json').is_file()
+                assert control.inspect_shared_build_job(saved['job_id'])['resources_released']
+                assert control.refresh_shared_build_job(saved['job_id'])['shared_terminal']==row['shared_terminal']
                 assert transport.calls.count('start')==1
                 return
             fresh=BoxControl(Project(f.project),systemd_transport=transport)

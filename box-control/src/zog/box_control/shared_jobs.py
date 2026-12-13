@@ -100,16 +100,17 @@ class SharedJobs(BuildJobs):
         if operation=='cancel' and getattr(self,'_cancel_already_reconciled',False):
             return None
         # PID1 may briefly have neither a readable child nor a settled
-        # terminal observation during exit. Only this exact observation error
-        # is retryable here; no prepare/start/cancel/cleanup redispatch.
+        # terminal observation during exit. Only these two exact observation
+        # conditions are retryable; no prepare/start/cancel/cleanup redispatch.
         for attempt in range(6):
             try:
                 result=self.transport.shared_build_call(operation,project_root=self.project.path,
                     **row['shared_binding'],job_id=row['job_id'],request_id=row['request_id'],**kwargs)
                 break
             except RuntimeOperationError as exc:
-                if (operation=='observe' and str(exc)=='live build child PID/cgroup unavailable'
-                        and attempt<5):
+                if (operation=='observe' and str(exc) in (
+                        'live build child PID/cgroup unavailable',
+                        'live shared child mount readback disappeared') and attempt<5):
                     time.sleep(.1)
                     continue
                 raise RecoveryRequired('shared job mechanism unresolved; preserve original intent') from exc
@@ -124,8 +125,19 @@ class SharedJobs(BuildJobs):
             raise RecoveryRequired('invalid shared cancellation acknowledgement')
         if operation=='cleanup' and type(result) is not bool:
             raise RecoveryRequired('invalid shared cleanup evidence')
-        if operation=='observe' and type(result) is not dict:
-            raise RecoveryRequired('invalid shared job observation')
+        if operation=='observe':
+            if type(result) is not dict:
+                raise RecoveryRequired('invalid shared job observation')
+            # The same durable job token and workspace are used throughout
+            # the retry. Do not accept another invocation even if readback
+            # recovered. Inherited refresh/history also check boot/ownership.
+            if attempt and row['invocation_id']:
+                inv=result.get('invocation_id')
+                terminal=result.get('terminal_evidence') or result.get('terminal')
+                if ((result.get('exists') and inv!=row['invocation_id'])
+                        or (inv is not None and inv!=row['invocation_id'])
+                        or (terminal is not None and terminal.get('invocation_id')!=row['invocation_id'])):
+                    raise RecoveryRequired('shared observation retry invocation differs')
         return result
 
     def submit_shared(self, request_id, request, root_id, workspace_request):
