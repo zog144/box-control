@@ -500,6 +500,10 @@ class BoxControl:
         from .shared_builds import SharedBuilds
         return SharedBuilds(self).root_status(root_id)
 
+    def shared_abandon_open(self, request, request_id):
+        from .shared_builds import SharedBuilds
+        return SharedBuilds(self).abandon_open(request,request_id)
+
     def shared_abandon_unaccepted_open(self, request, request_id):
         from .shared_builds import SharedBuilds
         return SharedBuilds(self).abandon_unaccepted_open(request,request_id)

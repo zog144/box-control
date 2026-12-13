@@ -17,6 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         python: ['3.12','3.13']
+        server:
+          - {ref: '770f28254518cd2af07d9fcff1c60e7024005bfb', newer: '0'}
+          - {ref: 'cf74b972a42d3977e84e70902493716c6331533b', newer: '1'}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,13 +33,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/root-control
-          ref: 770f28254518cd2af07d9fcff1c60e7024005bfb
+          ref: ${{ matrix.server.ref }}
           path: companions/root-control
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zog144/image-build
-          ref: 19892ce7fc6fbbd482f7ec0594426d608c83610f
+          ref: b080ea0de357f8f3305ee8f816dac70232352e3a
           path: companions/image-build
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -44,10 +47,10 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: |
           python -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
-          test "$(git -C companions/root-control rev-parse HEAD)" = 770f28254518cd2af07d9fcff1c60e7024005bfb
+          test "$(git -C companions/root-control rev-parse HEAD)" = ${{ matrix.server.ref }}
           cp -a box-control/src/zog/box_control/. companions/zog/src/zog/box_control/
           cp -a companions/root-control/src/zog/root_control/. companions/zog/src/zog/root_control/
-          test "$(git -C companions/image-build rev-parse HEAD)" = 19892ce7fc6fbbd482f7ec0594426d608c83610f
+          test "$(git -C companions/image-build rev-parse HEAD)" = b080ea0de357f8f3305ee8f816dac70232352e3a
           cp -a companions/image-build/src/zog/image_build/. companions/zog/src/zog/image_build/
       - name: Source-only provisional lifecycle and ordinary selected Project regressions
         env:
@@ -64,8 +67,9 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
         run: |
-          sudo --preserve-env=PYTHONPATH env ZOG_SHARED_PID1=1 "$(which python)" -B -m pytest -q -ra box-control/tests/test_shared_recovery_pair.py
+          sudo --preserve-env=PYTHONPATH env ZOG_SHARED_PID1=1 ZOG_SHARED_NEW_SERVER=${{ matrix.server.newer }} "$(which python)" -B -m pytest -q -ra box-control/tests/test_shared_recovery_pair.py
       - name: Actual protected store and Unix socket, simulated finite-job mechanism
+        if: matrix.server.newer == '0'
         env:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
         run: |

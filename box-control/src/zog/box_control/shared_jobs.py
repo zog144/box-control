@@ -215,10 +215,19 @@ class SharedJobs(BuildJobs):
     def _cancel_unstarted(self, raw):
         # Reconcile preparation only if the durable local state establishes
         # that no start could have been sent. Prepare never executes a command.
-        if raw.get('cancel_before_start') and not raw.get('cancel_not_started_proven'):
-            self._prepared(raw)
         if not raw.get('cancel_not_started_proven'):
-            self.call('cancel',job_id=raw['job_id'],expected_invocation_id=None)
+            try:
+                self.call('cancel',job_id=raw['job_id'],expected_invocation_id=None)
+            except RecoveryRequired as exc:
+                # Exact 770f2825 compatibility: a missing privileged
+                # preparation was explicitly refused, not a lost response.
+                # Newer daemons retire unprepared tokens directly.
+                if (not raw.get('cancel_before_start')
+                        or not isinstance(exc.__cause__,RuntimeOperationError)
+                        or str(exc.__cause__)!='shared job was not prepared'):
+                    raise
+                self._prepared(raw)
+                self.call('cancel',job_id=raw['job_id'],expected_invocation_id=None)
             # Exact #65 cancel(None) acknowledges only non-attempted start
             # and authoritative absence of this unit/slice. Persist before cleanup.
             raw['cancel_not_started_proven']=True
@@ -229,6 +238,13 @@ class SharedJobs(BuildJobs):
         if (observed.get('exists') is not False or
                 observed.get('terminal')!={'success':False,'reason':'not-started'}):
             raise RecoveryRequired('unstarted shared cleanup evidence differs')
+        if 'preparation_absent' in observed:
+            if (type(observed['preparation_absent']) is not bool
+                    or observed.get('cancelled_before_start') is not True
+                    or observed.get('start_attempted') is not False
+                    or observed.get('process_cleanup_complete') is not True):
+                raise RecoveryRequired('invalid unprepared command retirement evidence')
+            raw['preparation_absent']=observed['preparation_absent']
         raw.update(state='completed',outcome='cancelled',process_cleanup_complete=True,
                    completed_at=self.clock().clock()['clock'])
         self.retain_observation(raw,observed)

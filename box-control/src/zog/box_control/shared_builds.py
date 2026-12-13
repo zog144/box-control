@@ -360,3 +360,47 @@ class SharedBuilds:
             second['absence_proof']=result
             replace_json(self.directory/(key+'.json'),second)
             return result
+
+    def abandon_open(self, raw, request_id):
+        """Bind exact original open without issuing it, then abandon normally.
+
+        The newer privileged server retires unpublished roots under the
+        independently selected grant and returns an actual release receipt.
+        """
+        request=self._request(raw,request_id,'call')
+        if request['operation']!='open':
+            raise RuntimeOperationError('exact original shared open intent required')
+        if not CLIENT_COMPLETE:
+            raise RecoveryRequired('shared finite-job port not yet reviewed; no isolated fallback')
+        self.project.require_state_allowed()
+        self.project._validate_controller_state()
+        rid=request['root_id']
+        release=dict(operation='release',root_id=rid,reason='abandoned')
+        key=digest(release)
+        with ProjectLock(self.project.lock_file,timeout_seconds=self.control.mutation_lock_timeout_seconds):
+            self._check_fences()
+            self._capabilities()
+            groups=self._groups(self._records())
+            rows=groups.get(rid,[])
+            if any(other is not rows and not self._closed(other) for other in groups.values()):
+                raise RecoveryRequired('another shared root owns Project admission')
+            if rows and (len(rows)>2 or rows[0]['request']!=request
+                         or (len(rows)==2 and rows[1]['request']!=release)):
+                raise RecoveryRequired('opening is not an abandonment candidate')
+            from .shared_jobs import SharedJobs
+            if any(row['shared_binding']['root_id']==rid for row in SharedJobs(self.control).records()):
+                raise RecoveryRequired('shared job evidence retains opening')
+            if not rows:
+                first=dict(schema=CONTRACT,request_id=request_id,request=request,sequence=0,
+                           binding=self.binding,receipt=None)
+                replace_json(self.directory/(request_id+'.json'),first)
+                rows=[first]
+            if len(rows)==1:
+                second=dict(schema=CONTRACT,request_id=key,request=release,sequence=1,
+                            binding=self.binding,receipt=None)
+                replace_json(self.directory/(key+'.json'),second)
+            else:
+                synchronize_directory(self.directory)
+        # The durable abandonment row excludes competing admission/import
+        # between locks. call performs exact status/receipt reconciliation.
+        return self.call(release,key)

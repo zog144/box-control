@@ -43,10 +43,13 @@ class CutTransport(RootControlSystemdTransport):
         return result
 
 
-@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','absent-opening','start-after','producer'])
+@pytest.mark.parametrize('cut',['checkpoint-only','prepare-before','prepare-after','start-before','opening','absent-opening','start-after','producer','producer-cancel','unpublished-release'])
 def test_actual_recovery_pair(cut,monkeypatch):
     monkeypatch.setattr(shared_builds,'CLIENT_COMPLETE',True)
     with tempfile.TemporaryDirectory(dir='/var/lib',prefix='zog-shared-recovery-') as temp:
+        newer=os.environ.get('ZOG_SHARED_NEW_SERVER')=='1'
+        if cut=='unpublished-release' and not newer:
+            pytest.skip('new server supports actual unpublished release receipt')
         f=Fixture(Path(temp),'development')
         c=f.project/'fixture.c';c.write_text('#include <unistd.h>\nint main(void){sleep(3);return 0;}')
         subprocess.run(['gcc','-static','-O2',str(c),'-o',str(f.source/'usr/bin/fixture')],check=True)
@@ -84,6 +87,14 @@ def test_actual_recovery_pair(cut,monkeypatch):
             transport=CutTransport(socketpath,cut)
             control=BoxControl(Project(f.project),systemd_transport=transport)
             def call(req):return control.shared_call(req,digest(req))
+            if cut=='unpublished-release':
+                final=control.shared_abandon_open(f.open,digest(f.open))
+                assert final['state']=='released'
+                proof=control.shared_reclamation_status(f.rid)
+                assert proof['state']=='released' and proof['cleanup_verified'] and proof['footprint_absent']
+                assert proof['import_io'] is None and not f.root.exists()
+                with pytest.raises(RecoveryRequired,match='no import replay'):call(f.open)
+                return
             if cut=='absent-opening':
                 proof=control.shared_abandon_unaccepted_open(f.open,digest(f.open))
                 assert proof['state']=='absent' and proof['cleanup_verified'] and proof['footprint_absent']
@@ -115,7 +126,7 @@ def test_actual_recovery_pair(cut,monkeypatch):
                 startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
                 resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':128*1024*1024},
                 read_only_root=True,network_access=False)
-            if cut=='producer':
+            if cut in ('producer','producer-cancel'):
                 from zog.image_build.box_control_adapter import BoxControlExecutionAdapter
                 from zog.image_build.runner import BuildExecutionRequest
                 from zog.image_build.configuration import input_manifest
@@ -129,6 +140,25 @@ def test_actual_recovery_pair(cut,monkeypatch):
                     command=('/usr/bin/fixture',),environment={'PATH':'/usr/bin'},
                     working_directory='/image-build/source',timeout_seconds=20)
                 checkpoint=package/'build.controller.json'
+                if cut=='producer-cancel':
+                    from zog.image_build.configuration import shared_input_binding
+                    binding=shared_input_binding(request,checkpoint,control.project.state_dir)
+                    from zog.box_control.shared_protocol import job_binding
+                    from zog.box_control.durability import replace_json
+                    saved=dict(binding=binding,shared_binding=job_binding(f.rid,key),
+                               arguments=command,request_id=request_id,job_id=jid,resource_id=f.rid)
+                    replace_json(checkpoint,saved)
+                    adapter.release_shared_workspace_jobs(package,abandon=True)
+                    row=control.inspect_shared_build_job(jid)
+                    assert row['outcome']=='cancelled' and row['resources_released']
+                    assert transport.calls.count('start')==0
+                    if newer:
+                        assert row['preparation_absent'] is True
+                        assert 'prepare' not in transport.calls
+                    call(dict(operation='workspace-release',root_id=f.rid,package='alpha',workspace_request=key))
+                    call(dict(operation='release',root_id=f.rid,reason='abandoned'))
+                    assert adapter.shared_reclamation_status(f.rid)['cleanup_verified']
+                    return
                 result=adapter.execute_for_attempt(request,checkpoint)
                 assert result.exit_code==0 and result.cleanup_complete
                 assert adapter.execute_for_attempt(request,checkpoint)==result

@@ -85,3 +85,25 @@ producer property already checks both via exact capabilities. Require
 actual producer checkpoint abandonment and reclamation tests, complete
 combined graph/publication review, native systemd252 and journal/exit-hook
 acceptance before live use. No environment override or capability fallback.
+
+### Newer privileged recovery successor
+
+Root-control cf74b972 adds direct cancel(None) for a never-prepared job
+and a protected retirement receipt for unpublished roots. Prefer direct
+cancel; only the exact old 770f2825 refusal "shared job was not prepared"
+permits same-ID preparation reconciliation under durable no-start intent.
+Use shared_abandon_open(exact_open,request_id) to persist both local intents
+and request actual abandoned release, without ever issuing open. The
+absence-only proof API remains separate for the older 770f2825 contract.
+Image-build b080ea0d consumes checkpoint-only cancellation. Retain
+producer opening identity and route opening-only abandonment through
+shared_abandon_open on the newer server. Test matrix pins both server
+revisions and this exact combined producer reference.
+
+The newer server's protected /etc/zog/shared-execution.json configuration
+selects recovery or enabled mode, with a daemon lease and selected
+journal broker required for enabled mode. It refuses root execution
+peers in enabled mode. Local client gate stays false until independent
+tuple acceptance; recovery mode must not advertise new work. Deployment
+must attest nonroot peer, installed imports, grants, STATE and writer
+fence and preserve historical records. No deployment or mode changes here.

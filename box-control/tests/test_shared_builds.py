@@ -31,6 +31,7 @@ class Server:
         self.prepare_loss=None
         self.observe_unavailable=0
         self.root_state='released'
+        self.old_cancel=False
         self.foreign = False
         self.capabilities = CAPABILITIES
 
@@ -94,6 +95,8 @@ class Server:
             self.cleaned.add(job_id)
             return True
         if operation=='cancel':
+            if self.old_cancel and job_id not in self.jobs:
+                raise RuntimeOperationError('shared job was not prepared')
             if kw['expected_invocation_id'] is None and job_id in self.started:
                 raise OSError('attempted start not absent')
             self.cancelled.add(job_id)
@@ -448,3 +451,27 @@ def test_unaccepted_disposition_refuses_opening_then_release_reconciles(fixture,
     monkeypatch.setattr(f.server,'shared_compilation',remote)
     assert f.call(dict(operation='release',root_id=f.root,reason='abandoned'))['state']=='released'
     assert f.control.shared_reclamation_status(f.root)['cleanup_verified']
+
+@pytest.mark.parametrize('old',[False,True])
+def test_cancel_direct_or_exact_legacy_refusal(fixture,monkeypatch,old):
+    enabled(monkeypatch)
+    f=fixture
+    f.server.old_cancel=old
+    f.call(f.opened);work=f.workspace();f.call(work)
+    key=digest(work)
+    token=f.control.issue_shared_build_request_id(root_id=f.root,workspace_request=key)
+    row=f.control.cancel_shared_build_request(request_id=token,root_id=f.root,
+        workspace_request=key,**command(f,work))
+    assert row['outcome']=='cancelled'
+    assert [op for op,_ in f.server.job_calls].count('prepare')==int(old)
+    assert not f.server.started
+
+def test_abandon_open_real_receipt_without_import(fixture,monkeypatch):
+    enabled(monkeypatch)
+    f=fixture
+    receipt=f.control.shared_abandon_open(f.opened,digest(f.opened))
+    assert receipt['state']=='released'
+    assert len(f.server.results)==1
+    assert digest(f.opened) not in f.server.results
+    with pytest.raises(RecoveryRequired,match='no import replay'):
+        f.call(f.opened)
