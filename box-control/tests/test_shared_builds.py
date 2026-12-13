@@ -483,7 +483,7 @@ def test_recovery_only_server_refuses_new_work_allows_bound_retirement(fixture,m
     key=digest(work)
     token=f.control.issue_shared_build_request_id(root_id=f.root,workspace_request=key)
     f.server.capabilities={}
-    with pytest.raises(RecoveryRequired,match='capability'):
+    with pytest.raises(RecoveryRequired,match='exact shared privileged contract unavailable'):
         f.control.submit_shared_build_job(request_id=token,root_id=f.root,workspace_request=key,**command(f,work))
     row=f.control.cancel_shared_build_request(request_id=token,root_id=f.root,workspace_request=key,**command(f,work))
     assert row['outcome']=='cancelled' and not f.server.started
