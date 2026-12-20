@@ -1,0 +1,73 @@
+name: Exact shared controller pair regression
+on:
+  push:
+    branches: [regular/exact-shared-pair-20261220]
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12','3.13']
+        server:
+          - {ref: 'ad34e00f65abc2cfe43a280a673739e314d620e4', newer: '1'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 007bc2ff8b87ee2270b74a1adb7b7ca46e83132c
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/zog
+          ref: d47d86b363824c718d9c165124cb55bbed12e0f9
+          path: companions/zog
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: ${{ matrix.server.ref }}
+          path: companions/root-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/image-build
+          ref: 3d30d77b9a66c8efbbda546dd686edec6a7975f0
+          path: companions/image-build
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: |
+          python -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
+          test "$(git -C companions/root-control rev-parse HEAD)" = ${{ matrix.server.ref }}
+          cp -a box-control/src/zog/box_control/. companions/zog/src/zog/box_control/
+          cp -a companions/root-control/src/zog/root_control/. companions/zog/src/zog/root_control/
+          test "$(git -C companions/image-build rev-parse HEAD)" = 3d30d77b9a66c8efbbda546dd686edec6a7975f0
+          cp -a companions/image-build/src/zog/image_build/. companions/zog/src/zog/image_build/
+      - name: Source-only provisional lifecycle and ordinary selected Project regressions
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src
+        run: |
+          python -m pytest -q -ra box-control/tests/test_shared_builds.py box-control/tests/test_selected_project_state.py
+      - name: Actual production daemon and systemd finite jobs at exact companion
+        id: pid1
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src
+        run: |
+          test "$(ps -p 1 -o comm=)" = systemd
+          sudo --preserve-env=PYTHONPATH env ZOG_SHARED_PID1=1 "$(which python)" -B -m pytest -q -s companions/root-control/tests/test_shared_execution_pid1.py
+      - name: Actual recovery boundaries via production daemon
+        if: always() && (steps.pid1.outcome == 'success' || steps.pid1.outcome == 'failure')
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
+        run: |
+          sudo --preserve-env=PYTHONPATH env ZOG_SHARED_PID1=1 ZOG_SHARED_NEW_SERVER=${{ matrix.server.newer }} "$(which python)" -B -m pytest -q -ra box-control/tests/test_shared_recovery_pair.py
+      - name: Actual protected store and Unix socket, simulated finite-job mechanism
+        if: matrix.server.newer == '0'
+        env:
+          PYTHONPATH: ${{ github.workspace }}/companions/zog/src:${{ github.workspace }}/companions/root-control/tests:${{ github.workspace }}/box-control/tests
+        run: |
+          sudo --preserve-env=PYTHONPATH "$(which python)" -B -m pytest -q -ra box-control/tests/test_shared_storage_pair.py
