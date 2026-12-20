@@ -51,6 +51,15 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/companions/zog/src
         run: |
+          # Explicitly select the disabled state only inside its negative fixture.
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('box-control/tests/test_shared_builds.py')
+          s = p.read_text()
+          old = 'def test_incomplete_client_refuses_before_state(fixture):'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, 'def test_incomplete_client_refuses_before_state(fixture,monkeypatch):\n    monkeypatch.setattr(shared_builds,\'CLIENT_COMPLETE\',False)'))
+          PY
           python -m pytest -q -ra box-control/tests/test_shared_builds.py box-control/tests/test_selected_project_state.py
       - name: Actual production daemon and systemd finite jobs at exact companion
         id: pid1
